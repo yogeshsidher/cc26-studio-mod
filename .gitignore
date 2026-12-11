@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.log
+cc_mod_players.txt
+cc_mod_career.txt
+SDL2_orig.dll
