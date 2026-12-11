@@ -15,15 +15,17 @@ Press **`F2`** anytime in-game to toggle the Studio overlay (`ESC` or `Close [F2
 - **Match Dismissal & Wicket Odds (`Out & Wkt %`)**: Per-player **Never Out (0%)**, **Every Ball Wicket (100%)**, or custom **0%–100%** slider per ball, persisted across matches.
 - **Scout & Invest (`Scout & Invest`)**:
   - Separate **International Selection** (`All / Test / ODI / T20I` + National Pool) and **IPL / Franchise Selection** (`Local IND` vs `Overseas` tags + 4-Overseas XI cap tracker).
+  - **Auto-Select Best 13 / 15 / 18 Squad**: One-click balanced squad builder (WK, Batsmen, All-Rounders, Pace & Spin, respecting IPL Overseas ratios) that loads the picked squad into the Drawer.
   - Live captures players shown on Selection Squad, Reserves, Transfers, Contracts, and Averages screens.
   - Evaluates true hidden current ability, projected peak ability at age 27, and hidden prodigy growth multipliers.
 - **Auto & Unlimited Training (`Training`)**:
-  - **Auto Training Mode**: Automatically assigns nuanced training per player (Physio for injured/low-fitness, WK drills for keepers, weaker-skill balancing for all-rounders, General vs Technique by age).
-  - **Unlimited Training Sessions**: Keeps Batting, Bowling, Fielding, and Physio sessions unlimited so your entire squad can train simultaneously.
-  - **4 Nuanced Styles**: `Smart Balanced`, `Youth Potential`, `Match Prep`, and `T20 / IPL`, plus **`Train Now (+Step)`**.
+  - **Auto Training Mode**: Respects real in-game Coach/Fielding/Physio session limits (with **Fit First** priority allocating Physio to injured/low-fitness players before Fielding & Coaching), OR pair with **Unlimited Sessions** to train your whole squad simultaneously.
+  - **Unlimited Training Sessions**: Keeps Batting, Bowling, Fielding, and Physio sessions unlimited when toggled ON.
+  - **4 Nuanced Styles**: `Balanced`, `Youth Pot`, `Match Prep`, and `T20 / IPL`, plus **`Train Now (+Step)`**.
 - **Club & Rules (`Club & Rules`)**: Adaptive board for International vs IPL/Domestic teams — Unlimited Overseas (`4 -> ∞`), Ignore Offer Worth Cap, Unlimited Budget/Purse (`500M`), 100% Injury Immunity, Never Retire, Budget/Purse editors, and Staff 5/5 tiers.
 - **Match & Pitch (`Match & Pitch`)**: Always Win Toss, Force Very Sunny Weather, No Extras (My Bowling), Live Scoring Modes (`My Balls = 6/4`, `My Blitz`, `Opp Dots`), Pitch Bounce/Spin sliders, and Boundary sizes.
-- **Bulk Actions (`Bulk Actions`)**: One-click 1600% God Mode, 200% Superstar, 100% Form, Heal All, Unretire All, and 3 Years Younger across loaded players.
+- **Bulk Actions (`Bulk Actions`)**: One-click batch actions across your full managed squad(s) & loaded players — 1600% God Mode, 200% Superstar, Locked 100% Fitness, Locked 100% Form, Heal Injuries & Clear Bans, Full Match Ready, Unretire All, and 3 Years Younger.
+- **Career Logger (`Career Logger`)**: Structured multi-year exporter saving every completed match scorecard (`.json` + `.md`), `matches_master.csv`, `matches_my_team.csv`, `trophies_master.json/.csv`, per-year `season_summary.json`, and per-competition `series_matches.csv` under `cc26_logs/` for analysis and graphing.
 
 ---
 
@@ -83,6 +85,7 @@ cc26-studio-mod/
 │   └── uninstall_mod.bat # Restores SDL2_orig.dll -> SDL2.dll
 └── src/
     ├── lib.rs            # Detours, game hooks, scout/training engines, SDL2 entrypoints
+    ├── logger.rs         # Multi-year structured scorecard, series & trophy exporter
     ├── player.rs         # CrPlayer / CrTeam / CrMatch memory layouts & bitfield helpers
     ├── gl_ui.rs          # Pure-Rust OpenGL 2D Material Design 3 renderer & GDI font atlas
     ├── ui.rs             # In-game Studio tabs, drawer, sliders, scout & training views

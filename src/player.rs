@@ -11,6 +11,7 @@ pub static HAS_ANY_BAT_OUT_MOD: AtomicBool = AtomicBool::new(false);
 pub static HAS_ANY_BOWL_WKT_MOD: AtomicBool = AtomicBool::new(false);
 pub static HAS_ANY_NEVER_OUT: AtomicBool = AtomicBool::new(false);
 pub static HAS_ANY_FORM_OVERRIDE: AtomicBool = AtomicBool::new(false);
+pub static HAS_ANY_FIT_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 // --------------------------------------------------------------------------
 // CrPlayer offsets
@@ -231,6 +232,7 @@ pub struct Registry {
     pub persistent_bowl_wkt: HashMap<u16, u8>,
     pub persistent_names: HashMap<u16, String>,
     pub form_overrides: HashMap<usize, (Option<i32>, Option<i32>)>,
+    pub fit_overrides: HashMap<usize, i32>,
     pub screen_tables: HashMap<usize, ScreenTable>,
     pub last_screen_table: usize,
     pub active_profile_obj: usize,
@@ -258,6 +260,7 @@ impl Registry {
             persistent_bowl_wkt: HashMap::new(),
             persistent_names: HashMap::new(),
             form_overrides: HashMap::new(),
+            fit_overrides: HashMap::new(),
             screen_tables: HashMap::new(),
             last_screen_table: 0,
             active_profile_obj: 0,
@@ -398,6 +401,7 @@ impl Registry {
     pub fn remove_player(&mut self, ptr: usize) {
         self.players.remove(&ptr);
         self.form_overrides.remove(&ptr);
+        self.fit_overrides.remove(&ptr);
         for tbl in self.screen_tables.values_mut() {
             tbl.players.retain(|&p| p != ptr);
         }
@@ -436,11 +440,13 @@ impl Registry {
         HAS_ANY_BOWL_WKT_MOD.store(any_bowl, Ordering::Relaxed);
         HAS_ANY_NEVER_OUT.store(any_no, Ordering::Relaxed);
         HAS_ANY_FORM_OVERRIDE.store(any_form, Ordering::Relaxed);
+        HAS_ANY_FIT_OVERRIDE.store(!self.fit_overrides.is_empty(), Ordering::Relaxed);
     }
 
     pub fn clear(&mut self) {
         self.players.clear();
         self.form_overrides.clear();
+        self.fit_overrides.clear();
         self.screen_tables.clear();
         self.last_screen_table = 0;
         self.active_profile_obj = 0;
@@ -661,13 +667,18 @@ pub unsafe fn read_first_name(player_ptr: usize) -> String {
 
 pub unsafe fn get_form_pct(player_ptr: usize, offset: usize) -> i32 {
     let ovr = with_registry(|reg| {
-        reg.players.get(&player_ptr).and_then(|p| {
-            if offset == OFF_BAT_FORM {
-                p.bat_form_override
-            } else {
-                p.bowl_form_override
-            }
-        })
+        reg.form_overrides
+            .get(&player_ptr)
+            .and_then(|(b, w)| if offset == OFF_BAT_FORM { *b } else { *w })
+            .or_else(|| {
+                reg.players.get(&player_ptr).and_then(|p| {
+                    if offset == OFF_BAT_FORM {
+                        p.bat_form_override
+                    } else {
+                        p.bowl_form_override
+                    }
+                })
+            })
     });
     if let Some(v) = ovr {
         return v;
@@ -684,12 +695,15 @@ pub unsafe fn set_form_pct(player_ptr: usize, offset: usize, pct: i32) {
     mark_modified(player_ptr);
 
     with_registry(|reg| {
-        let ovr = if clamped > 100 { Some(clamped) } else { None };
+        let ovr = if clamped >= 100 { Some(clamped) } else { None };
         let entry = reg.form_overrides.entry(player_ptr).or_insert((None, None));
         if offset == OFF_BAT_FORM {
             entry.0 = ovr;
         } else {
             entry.1 = ovr;
+        }
+        if entry.0.is_none() && entry.1.is_none() {
+            reg.form_overrides.remove(&player_ptr);
         }
         if let Some(p) = reg.players.get_mut(&player_ptr) {
             if offset == OFF_BAT_FORM {
@@ -758,6 +772,23 @@ pub unsafe fn shift_dob_years(player_ptr: usize, delta_years: f64) {
     }
 }
 
+pub unsafe fn set_fitness_pct(player_ptr: usize, pct: i32) {
+    if player_ptr < 0x10000 {
+        return;
+    }
+    let clamped = pct.clamp(0, 100);
+    set_scaled_bitfield_pct(player_ptr, OFF_FITNESS_BITS, 11, 0x7FF, clamped);
+    set_scaled_bitfield_pct(player_ptr, OFF_FITNESS_BITS, 0, 0x7FF, clamped);
+    with_registry(|reg| {
+        if clamped >= 100 {
+            reg.fit_overrides.insert(player_ptr, 100);
+        } else {
+            reg.fit_overrides.remove(&player_ptr);
+        }
+        reg.sync_match_mod_flags();
+    });
+}
+
 pub unsafe fn is_injured_or_banned(player_ptr: usize) -> bool {
     let v = *((player_ptr + OFF_INJURY_BAN) as *const u32);
     let mut masked = v & 0x7F;
@@ -768,10 +799,13 @@ pub unsafe fn is_injured_or_banned(player_ptr: usize) -> bool {
 }
 
 pub unsafe fn heal_player(player_ptr: usize) {
+    if player_ptr < 0x10000 {
+        return;
+    }
     let p = (player_ptr + OFF_INJURY_BAN) as *mut u32;
-    *p &= !0x7Fu32;
+    *p &= !0xFFu32;
     *((player_ptr + OFF_INJURY_DAYS) as *mut i32) = 0;
-    set_scaled_bitfield_pct(player_ptr, OFF_FITNESS_BITS, 11, 0x7FF, 100);
+    set_fitness_pct(player_ptr, 100);
     mark_modified(player_ptr);
 }
 

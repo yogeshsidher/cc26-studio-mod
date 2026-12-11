@@ -1090,11 +1090,18 @@ impl<'a> GlCanvas<'a> {
                 self.circle(cx, cy, 2.6, col);
                 self.rounded_rect(cx + 4.2, cy + 4.2, 3.6, 1.8, 0.9, col);
             }
-            _ => {
+            7 => {
                 // Training Dumbbell / Progression Bars
                 self.rounded_rect(cx - 7.5, cy - 1.2, 15.0, 2.4, 1.0, col);
                 self.rounded_rect(cx - 7.0, cy - 5.5, 3.0, 11.0, 1.2, col);
                 self.rounded_rect(cx + 4.0, cy - 5.5, 3.0, 11.0, 1.2, col);
+            }
+            _ => {
+                // Career Logger Document / Graph Icon
+                self.rounded_outline(cx - 6.0, cy - 7.0, 12.0, 14.0, 2.2, 1.4, col);
+                self.rounded_rect(cx - 3.5, cy - 3.0, 7.0, 1.8, 0.8, col);
+                self.rounded_rect(cx - 3.5, cy + 0.5, 5.0, 1.8, 0.8, col);
+                self.rounded_rect(cx - 3.5, cy + 4.0, 7.0, 1.8, 0.8, col);
             }
         }
     }

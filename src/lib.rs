@@ -12,6 +12,7 @@
 
 mod forwards;
 mod gl_ui;
+mod logger;
 mod player;
 mod ui;
 
@@ -29,6 +30,8 @@ const IMAGE_BASE: usize = 0x14000_0000;
 const VA_APP_STATE: usize = 0x14070_68B0;      // DAT_1407068b0
 const VA_GET_BAT_FORM: usize = 0x14029_2130;
 const VA_GET_BOWL_FORM: usize = 0x14025_9B40;
+const VA_PLAYER_FITNESS: usize = 0x14029_2C60;
+const VA_TROPHY_ADD: usize = 0x14001_2810;
 const VA_PLAYER_DTOR: usize = 0x14028_E810;
 const VA_PLAYER_SET_KEEPER: usize = 0x14029_1CA0;
 const VA_PROFILE_REFRESH: usize = 0x14018_8B40; // GPlayerProfile::FUN_140188b40
@@ -133,7 +136,10 @@ pub(crate) static MOD_NO_EXTRAS_MY_BOWL: AtomicBool = AtomicBool::new(false);
 pub(crate) static MOD_SCORING_MODE: AtomicU8 = AtomicU8::new(0); // 0=Norm, 1=My6s, 2=My4s, 3=Blitz, 4=OppDot
 pub(crate) static MOD_UNLIMITED_TRAINING: AtomicBool = AtomicBool::new(false);
 pub(crate) static MOD_AUTO_TRAINING: AtomicBool = AtomicBool::new(false);
+pub(crate) static MOD_AUTO_TRAIN_FIT_FIRST: AtomicBool = AtomicBool::new(true);
 pub(crate) static MOD_TRAINING_STYLE: AtomicU8 = AtomicU8::new(0); // 0=Balanced, 1=Youth, 2=MatchPrep, 3=T20Ipl
+pub(crate) static MOD_LOGGER_ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static MOD_LOGGER_MY_ONLY: AtomicBool = AtomicBool::new(false);
 
 fn get_sdl_orig() -> Option<&'static SdlOrig> {
     SDL_ORIG
@@ -195,9 +201,12 @@ type TeamCompIdFn = unsafe extern "C" fn(usize) -> u32;
 type PlayerOvsCompFn = unsafe extern "C" fn(usize, u32) -> i32;
 type PlayerEligIdFn = unsafe extern "C" fn(usize) -> u16;
 type CoachAssignFn = unsafe extern "C" fn(usize, usize, i32, u32, usize, i32);
+type TrophyAddFn = unsafe extern "C" fn(usize, u32);
 
 static TRAMP_BAT_FORM: OnceLock<GetFormFn> = OnceLock::new();
 static TRAMP_BOWL_FORM: OnceLock<GetFormFn> = OnceLock::new();
+static TRAMP_FITNESS: OnceLock<GetFormFn> = OnceLock::new();
+static TRAMP_TROPHY_ADD: OnceLock<TrophyAddFn> = OnceLock::new();
 static TRAMP_PLAYER_DTOR: OnceLock<DtorFn> = OnceLock::new();
 static TRAMP_DB_LOAD_ALL: OnceLock<DbLoadAllFn> = OnceLock::new();
 pub(crate) static TRAMP_GET_BUDGET_REM: OnceLock<TeamGetI32Fn> = OnceLock::new();
@@ -286,7 +295,10 @@ unsafe extern "C" fn hk_get_bat_form(player_ptr: usize, out_fp: usize) -> usize 
     };
     if player::HAS_ANY_FORM_OVERRIDE.load(Ordering::Relaxed) && out_fp > 0x10000 {
         let ovr = player::with_registry(|reg| {
-            reg.players.get(&player_ptr).and_then(|p| p.bat_form_override)
+            reg.form_overrides
+                .get(&player_ptr)
+                .and_then(|(b, _)| *b)
+                .or_else(|| reg.players.get(&player_ptr).and_then(|p| p.bat_form_override))
         });
         if let Some(pct) = ovr {
             *(out_fp as *mut i32) = (((pct as f64) / 100.0) * 4096.0) as i32;
@@ -303,13 +315,40 @@ unsafe extern "C" fn hk_get_bowl_form(player_ptr: usize, out_fp: usize) -> usize
     };
     if player::HAS_ANY_FORM_OVERRIDE.load(Ordering::Relaxed) && out_fp > 0x10000 {
         let ovr = player::with_registry(|reg| {
-            reg.players.get(&player_ptr).and_then(|p| p.bowl_form_override)
+            reg.form_overrides
+                .get(&player_ptr)
+                .and_then(|(_, w)| *w)
+                .or_else(|| reg.players.get(&player_ptr).and_then(|p| p.bowl_form_override))
         });
         if let Some(pct) = ovr {
             *(out_fp as *mut i32) = (((pct as f64) / 100.0) * 4096.0) as i32;
         }
     }
     res
+}
+
+unsafe extern "C" fn hk_get_fitness(player_ptr: usize, out_fp: usize) -> usize {
+    let res = if let Some(orig) = TRAMP_FITNESS.get() {
+        orig(player_ptr, out_fp)
+    } else {
+        out_fp
+    };
+    if player::HAS_ANY_FIT_OVERRIDE.load(Ordering::Relaxed) && out_fp > 0x10000 {
+        let ovr = player::with_registry(|reg| reg.fit_overrides.get(&player_ptr).copied());
+        if let Some(pct) = ovr {
+            *(out_fp as *mut i32) = (((pct as f64) / 100.0) * 4096.0) as i32;
+        }
+    }
+    res
+}
+
+unsafe extern "C" fn hk_trophy_add(mgr: usize, trophy_id: u32) {
+    if let Some(orig) = TRAMP_TROPHY_ADD.get() {
+        orig(mgr, trophy_id);
+    }
+    if MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
+        logger::on_trophy_awarded(trophy_id);
+    }
 }
 
 unsafe fn set_active_profile_player(profile_obj: usize, p_ptr: usize) {
@@ -843,8 +882,11 @@ unsafe extern "C" fn hk_plist_populate(this: usize) {
     }
     if MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed) || MOD_AUTO_TRAINING.load(Ordering::Relaxed) {
         let teams = get_my_teams();
+        let unlim = MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed);
         for t in teams {
-            ensure_unlimited_training_sessions(t);
+            if unlim {
+                ensure_unlimited_training_sessions(t);
+            }
             if MOD_AUTO_TRAINING.load(Ordering::Relaxed) {
                 let is_coach_tbl = player::with_registry(|reg| {
                     reg.screen_tables
@@ -867,8 +909,7 @@ unsafe extern "C" fn hk_coach_assign(
     chained_coach: usize,
     field_tech: i32,
 ) {
-    let unlim = MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed)
-        || MOD_AUTO_TRAINING.load(Ordering::Relaxed);
+    let unlim = MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed);
     if unlim {
         if coach_obj > 0x10000 {
             let cur = *((coach_obj + 0x10) as *const u32);
@@ -1064,6 +1105,8 @@ unsafe fn install_game_hooks() {
 
     install_one(exe_base + (VA_GET_BAT_FORM - IMAGE_BASE), hk_get_bat_form as *const (), &TRAMP_BAT_FORM);
     install_one(exe_base + (VA_GET_BOWL_FORM - IMAGE_BASE), hk_get_bowl_form as *const (), &TRAMP_BOWL_FORM);
+    install_one(exe_base + (VA_PLAYER_FITNESS - IMAGE_BASE), hk_get_fitness as *const (), &TRAMP_FITNESS);
+    install_one(exe_base + (VA_TROPHY_ADD - IMAGE_BASE), hk_trophy_add as *const (), &TRAMP_TROPHY_ADD);
     install_one(exe_base + (VA_PLAYER_DTOR - IMAGE_BASE), hk_player_dtor as *const (), &TRAMP_PLAYER_DTOR);
     install_one(exe_base + (VA_PROFILE_REFRESH - IMAGE_BASE), hk_profile_refresh as *const (), &TRAMP_PROFILE_REFRESH);
     install_one(exe_base + (VA_PROFILE_STATS - IMAGE_BASE), hk_profile_stats as *const (), &TRAMP_PROFILE_STATS);
@@ -1950,27 +1993,285 @@ pub(crate) unsafe fn assign_player_training(
     }
 }
 
+pub(crate) unsafe fn collect_all_my_squad_ptrs() -> Vec<usize> {
+    let mut out = Vec::new();
+    for t in get_my_teams() {
+        for p in get_team_players_raw(t) {
+            if p > 0x10000 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    player::with_registry(|reg| {
+        for &p in reg.players.keys() {
+            if p > 0x10000 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    });
+    out
+}
+
+pub(crate) unsafe fn pick_best_balanced_squad(
+    pool_ptrs: &[usize],
+    squad_size: usize,
+    ipl_mode: bool,
+    intl_format: u8,
+    team_ptr: usize,
+) -> (Vec<player::ScoutReport>, String) {
+    let mut candidates_raw: Vec<usize> = pool_ptrs.iter().copied().filter(|&p| p > 0x10000).collect();
+    // Ensure at least squad_size candidates by supplementing from Squad + Nation/IPL DB Pool
+    if candidates_raw.len() < squad_size {
+        for p in get_team_players_raw(team_ptr) {
+            if p > 0x10000 && !candidates_raw.contains(&p) {
+                candidates_raw.push(p);
+            }
+        }
+    }
+    if candidates_raw.len() < squad_size {
+        for p in get_domestic_db_prospects(ipl_mode, team_ptr, 600) {
+            if p > 0x10000 && !candidates_raw.contains(&p) {
+                candidates_raw.push(p);
+            }
+        }
+    }
+
+    let mut reports = evaluate_scout_list(&candidates_raw, ipl_mode, intl_format, team_ptr);
+    if !ipl_mode {
+        reports.retain(|r| r.verdict != "INELIG");
+    }
+
+    let rank_score = |r: &player::ScoutReport| -> f32 {
+        let mut s = (r.cur_ovr as f32) * 0.62 + (r.invest_score as f32) * 0.38;
+        if r.injured {
+            s -= 18.0;
+        }
+        if r.fit_pct >= 80 {
+            s += 2.0;
+        }
+        s
+    };
+    reports.sort_by(|a, b| {
+        rank_score(b)
+            .partial_cmp(&rank_score(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.cur_ovr.cmp(&a.cur_ovr))
+    });
+
+    let max_ovs = if !ipl_mode || MOD_UNLIMITED_OVERSEAS.load(Ordering::Relaxed) {
+        squad_size
+    } else {
+        match squad_size {
+            0..=13 => 5,
+            14..=16 => 5,
+            _ => 6,
+        }
+    };
+
+    let (need_wk, need_bat, need_ar, need_bowl) = match squad_size {
+        0..=13 => (1usize, 5usize, 2usize, 5usize),
+        14..=16 => (2usize, 6usize, 3usize, 4usize),
+        _ => (2usize, 7usize, 4usize, 5usize),
+    };
+
+    let mut chosen: Vec<player::ScoutReport> = Vec::with_capacity(squad_size);
+    let mut used_ptrs = Vec::with_capacity(squad_size);
+    let mut ovs_used = 0usize;
+
+    let mut try_take = |pred: &dyn Fn(&player::ScoutReport) -> bool, count: usize| {
+        let mut taken = 0usize;
+        for r in &reports {
+            if chosen.len() >= squad_size || taken >= count {
+                break;
+            }
+            if used_ptrs.contains(&r.ptr) {
+                continue;
+            }
+            if r.is_overseas && ovs_used >= max_ovs {
+                continue;
+            }
+            if pred(r) {
+                used_ptrs.push(r.ptr);
+                if r.is_overseas {
+                    ovs_used += 1;
+                }
+                chosen.push(r.clone());
+                taken += 1;
+            }
+        }
+    };
+
+    try_take(&|r| r.is_keeper, need_wk);
+    try_take(&|r| !r.is_keeper && !r.is_ar && !r.is_bowl && r.is_bat, need_bat);
+    try_take(&|r| r.is_ar, need_ar);
+    // Diversify Pace + Spin bowlers if possible
+    let pace_target = (need_bowl + 1) / 2;
+    let spin_target = need_bowl - pace_target;
+    try_take(&|r| r.is_bowl && !r.is_ar && !r.role_label.contains("Spin"), pace_target);
+    try_take(&|r| r.is_bowl && !r.is_ar && r.role_label.contains("Spin"), spin_target);
+    try_take(&|r| r.is_bowl && !r.is_ar, need_bowl);
+    // Fill any remaining squad spots with best remaining eligible players
+    try_take(&|_| true, squad_size);
+
+    let wk_c = chosen.iter().filter(|r| r.is_keeper).count();
+    let ar_c = chosen.iter().filter(|r| r.is_ar).count();
+    let bowl_c = chosen.iter().filter(|r| r.is_bowl && !r.is_ar).count();
+    let bat_c = chosen.len().saturating_sub(wk_c + ar_c + bowl_c);
+    let ovs_c = chosen.iter().filter(|r| r.is_overseas).count();
+
+    let summary = if ipl_mode {
+        format!("{} WK • {} BAT • {} AR • {} BWL ({} OVS)", wk_c, bat_c, ar_c, bowl_c, ovs_c)
+    } else {
+        format!("{} WK • {} BAT • {} AR • {} BWL", wk_c, bat_c, ar_c, bowl_c)
+    };
+    (chosen, summary)
+}
+
+pub(crate) unsafe fn get_staff_session_limits(team_ptr: usize) -> (usize, usize, usize) {
+    if team_ptr <= 0x10000 {
+        return (0, 0, 0);
+    }
+    let Some(&base) = EXE_BASE.get() else {
+        return (0, 0, 0);
+    };
+    let get_obj_raw = |va: usize| -> usize {
+        let f: TeamGetStaffObjFn = std::mem::transmute(base + (va - IMAGE_BASE));
+        let mut obj: usize = 0;
+        f(team_ptr, &mut obj);
+        if obj > 0x10000 {
+            ((*((obj + 0x10) as *const u32)) & 0xF) as usize
+        } else {
+            0
+        }
+    };
+    (
+        get_obj_raw(VA_TEAM_GET_COACH_OBJ),
+        get_obj_raw(VA_TEAM_GET_FIELD_OBJ),
+        get_obj_raw(VA_TEAM_GET_PHYSIO_OBJ),
+    )
+}
+
 pub(crate) unsafe fn apply_auto_training(team_ptr: usize, style: u8) -> usize {
     if team_ptr <= 0x10000 {
         return 0;
     }
-    let unlim = MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed)
-        || MOD_AUTO_TRAINING.load(Ordering::Relaxed);
+    let unlim = MOD_UNLIMITED_TRAINING.load(Ordering::Relaxed);
+    let fit_first = MOD_AUTO_TRAIN_FIT_FIRST.load(Ordering::Relaxed);
     if unlim {
         ensure_unlimited_training_sessions(team_ptr);
-    }
-    let plans = get_squad_training_plans(team_ptr, style);
-    let mut count = 0usize;
-    for p in &plans {
-        if p.active_kind != p.recommended_kind {
-            assign_player_training(team_ptr, p.ptr, p.recommended_kind);
+        let plans = get_squad_training_plans(team_ptr, style);
+        let mut count = 0usize;
+        for p in &plans {
+            if p.active_kind != p.recommended_kind {
+                assign_player_training(team_ptr, p.ptr, p.recommended_kind);
+            }
+            count += 1;
         }
-        count += 1;
-    }
-    if unlim {
         ensure_unlimited_training_sessions(team_ptr);
+        return count;
     }
-    count
+
+    // Respect real game limits: clear current assignments first so staff counters refund cleanly
+    let plans = get_squad_training_plans(team_ptr, style);
+    for p in &plans {
+        if p.active_kind != player::TrainingKind::None {
+            assign_player_training(team_ptr, p.ptr, player::TrainingKind::None);
+        }
+    }
+
+    let (mut coach_rem, mut field_rem, mut phys_rem) = get_staff_session_limits(team_ptr);
+    let mut assigned_ptrs: Vec<usize> = Vec::new();
+
+    // 1. Allocate Physio slots first (injuries & lowest fitness) so best players stay match-fit
+    if phys_rem > 0 {
+        let mut phys_cands: Vec<&player::TrainingPlan> = plans.iter().collect();
+        phys_cands.sort_by(|a, b| {
+            let a_inj = player::is_injured_or_banned(a.ptr);
+            let b_inj = player::is_injured_or_banned(b.ptr);
+            b_inj
+                .cmp(&a_inj)
+                .then_with(|| a.fit_pct.cmp(&b.fit_pct))
+                .then_with(|| b.bat_cur.max(b.bowl_cur).cmp(&a.bat_cur.max(a.bowl_cur)))
+        });
+        for p in phys_cands {
+            if phys_rem == 0 {
+                break;
+            }
+            let needs_fit = player::is_injured_or_banned(p.ptr)
+                || p.fit_pct < if fit_first { 98 } else { 80 };
+            if needs_fit {
+                assign_player_training(team_ptr, p.ptr, player::TrainingKind::Physio);
+                assigned_ptrs.push(p.ptr);
+                phys_rem -= 1;
+            }
+        }
+    }
+
+    // 2. Allocate Fielding / Wicketkeeping slots
+    if field_rem > 0 {
+        let mut field_cands: Vec<&player::TrainingPlan> = plans
+            .iter()
+            .filter(|p| !assigned_ptrs.contains(&p.ptr))
+            .collect();
+        field_cands.sort_by(|a, b| {
+            let a_wk = a.recommended_kind == player::TrainingKind::Wicketkeeping;
+            let b_wk = b.recommended_kind == player::TrainingKind::Wicketkeeping;
+            b_wk.cmp(&a_wk)
+                .then_with(|| a.field_pct.cmp(&b.field_pct))
+                .then_with(|| a.age.cmp(&b.age))
+        });
+        for p in field_cands {
+            if field_rem == 0 {
+                break;
+            }
+            let kind = if player::is_keeper(p.ptr) && p.field_pct < 86 {
+                player::TrainingKind::Wicketkeeping
+            } else {
+                player::TrainingKind::Fielding
+            };
+            assign_player_training(team_ptr, p.ptr, kind);
+            assigned_ptrs.push(p.ptr);
+            field_rem -= 1;
+        }
+    }
+
+    // 3. Allocate Coach (Bat / Bowl General or Tech) slots to highest-upside/core players
+    if coach_rem > 0 {
+        let mut coach_cands: Vec<&player::TrainingPlan> = plans
+            .iter()
+            .filter(|p| !assigned_ptrs.contains(&p.ptr))
+            .collect();
+        coach_cands.sort_by(|a, b| {
+            let a_sc = (35 - a.age).max(0) * 3 + a.bat_cur.max(a.bowl_cur);
+            let b_sc = (35 - b.age).max(0) * 3 + b.bat_cur.max(b.bowl_cur);
+            b_sc.cmp(&a_sc)
+        });
+        for p in coach_cands {
+            if coach_rem == 0 {
+                break;
+            }
+            let kind = match p.recommended_kind {
+                player::TrainingKind::BatGeneral
+                | player::TrainingKind::BatTechnique
+                | player::TrainingKind::BowlGeneral
+                | player::TrainingKind::BowlTechnique => p.recommended_kind,
+                _ => {
+                    if p.bowl_cur > p.bat_cur + 5 {
+                        if p.age <= 24 { player::TrainingKind::BowlGeneral } else { player::TrainingKind::BowlTechnique }
+                    } else if p.age <= 24 {
+                        player::TrainingKind::BatGeneral
+                    } else {
+                        player::TrainingKind::BatTechnique
+                    }
+                }
+            };
+            assign_player_training(team_ptr, p.ptr, kind);
+            assigned_ptrs.push(p.ptr);
+            coach_rem -= 1;
+        }
+    }
+
+    assigned_ptrs.len()
 }
 
 pub(crate) unsafe fn run_nuanced_training_session(team_ptr: usize, style: u8) -> usize {
@@ -2162,6 +2463,16 @@ pub unsafe extern "C" fn SDL_GL_SwapWindow(window: *mut c_void) {
         return;
     };
     install_game_hooks();
+
+    if MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
+        let do_scan = logger::with_logger(|st| {
+            st.frame_counter = st.frame_counter.wrapping_add(1);
+            st.frame_counter % 120 == 1
+        });
+        if do_scan {
+            let _ = logger::scan_and_log_all(MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed));
+        }
+    }
 
     let is_open = ui::UI.lock().map(|u| u.menu_open).unwrap_or(false);
     if is_open && gl_ui::ensure_gl(orig.gl_get_proc_address) {
