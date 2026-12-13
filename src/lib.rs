@@ -1114,11 +1114,18 @@ unsafe extern "C" fn hk_sim_commit_ball(sim: usize, param_2: usize) {
 }
 
 unsafe fn install_one<F: Copy>(target: usize, hook: *const (), slot: &OnceLock<F>) {
-    if let Ok(detour) = RawDetour::new(target as *const (), hook) {
-        let tramp: F = std::mem::transmute_copy(&detour.trampoline());
-        let _ = slot.set(tramp);
-        if detour.enable().is_ok() {
-            DETOURS.lock().unwrap().push(detour);
+    match RawDetour::new(target as *const (), hook) {
+        Ok(detour) => {
+            let tramp: F = std::mem::transmute_copy(&detour.trampoline());
+            let _ = slot.set(tramp);
+            if let Err(e) = detour.enable() {
+                diag::log_line(&format!("hook enable failed @ 0x{:X}: {:?}", target, e));
+            } else {
+                DETOURS.lock().unwrap().push(detour);
+            }
+        }
+        Err(e) => {
+            diag::log_line(&format!("hook create failed @ 0x{:X}: {:?}", target, e));
         }
     }
 }
@@ -1129,11 +1136,11 @@ unsafe fn install_game_hooks() {
     }
     let exe_base = GetModuleHandleA(std::ptr::null()) as usize;
     if exe_base == 0 {
+        diag::log_line("install_game_hooks: exe_base == 0");
         return;
     }
     let _ = EXE_BASE.set(exe_base);
-    diag::install_crash_handler();
-    diag::log_line(&format!("install_game_hooks exe_base=0x{:X}", exe_base));
+    diag::log_line(&format!("install_game_hooks: exe_base=0x{:X}", exe_base));
     let seed = (exe_base as u64) ^ 0xA5A5_5A5A_1357_2468;
     RNG_STATE.store(seed, Ordering::Relaxed);
 
@@ -2894,7 +2901,6 @@ pub unsafe extern "C" fn SDL_PollEvent(event: *mut [u8; 56]) -> c_int {
                     ui.search_focused = false;
                     ui.dragging_menu = false;
                     ui.active_slider = 0;
-                    diag::log_line(&format!("F2 toggled menu_open={}", ui.menu_open));
                 }
                 continue;
             }
@@ -3004,7 +3010,10 @@ pub unsafe extern "C" fn SDL_GL_SwapWindow(window: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(_hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
+        diag::reset_session_log();
+        diag::log_line("DLL_PROCESS_ATTACH");
         forwards::init_forwards();
+        diag::log_line("forwards::init_forwards done");
     }
     1
 }
