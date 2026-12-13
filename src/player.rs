@@ -21,8 +21,11 @@ pub const OFF_FLAGS: usize = 0x4C;
 pub const OFF_DOB_PRIMARY: usize = 0x30;      // double COleDateTime days
 pub const OFF_DOB_ALT2: usize = 0x3C;         // double COleDateTime days when (flags & 2) != 0
 pub const OFF_FIRST_NAME_DEFAULT: usize = 0x280;
+pub const OFF_LAST_NAME_DEFAULT: usize = 0x288;
 pub const OFF_FIRST_NAME_ALT2: usize = 0x2A0;
+pub const OFF_LAST_NAME_ALT2: usize = 0x2A8;
 pub const OFF_FIRST_NAME_ALT4: usize = 0x2B8;
+pub const OFF_LAST_NAME_ALT4: usize = 0x2C0;
 pub const OFF_FITNESS_BITS: usize = 0x2E0;    // bits 11..21 (>> 11 & 0x7FF, 0..2047)
 pub const OFF_BAT_AGGR_OD: usize = 0x2F4;
 pub const OFF_BAT_AGGR_FC: usize = 0x2F8;
@@ -33,7 +36,6 @@ pub const OFF_BAT_ABILITY: usize = 0x30C;
 pub const OFF_CATCHING: usize = 0x310;
 pub const OFF_FIELDING: usize = 0x314;
 pub const OFF_BAT_COACH_EFF: usize = 0x318;   // bits 3..9 (>> 3 & 0x7F, 0..127)
-#[allow(dead_code)]
 pub const OFF_RETIRE_FLAGS: usize = 0x31C;    // bits 6..11 (when flags & 8)
 pub const OFF_BAT_COACH_DAYS: usize = 0x490;
 pub const OFF_BOWL_COACH_DAYS: usize = 0x491;
@@ -226,6 +228,23 @@ pub struct ScoutReport {
     pub verdict: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct PlayerSnapshot {
+    pub bat_ab: i32,
+    pub bowl_ab: i32,
+    pub bat_aggr_fc: i32,
+    pub bat_aggr_od: i32,
+    pub bowl_aggr_fc: i32,
+    pub bowl_aggr_od: i32,
+    pub fielding: i32,
+    pub catching: i32,
+    pub fitness_raw: u32,
+    pub bat_form: u8,
+    pub bowl_form: u8,
+    pub injury_ban: u32,
+    pub injury_days: i32,
+}
+
 pub struct Registry {
     pub players: HashMap<usize, TrackedPlayer>,
     pub persistent_bat_out: HashMap<u16, u8>,
@@ -233,6 +252,7 @@ pub struct Registry {
     pub persistent_names: HashMap<u16, String>,
     pub form_overrides: HashMap<usize, (Option<i32>, Option<i32>)>,
     pub fit_overrides: HashMap<usize, i32>,
+    pub snapshots: HashMap<usize, PlayerSnapshot>,
     pub screen_tables: HashMap<usize, ScreenTable>,
     pub last_screen_table: usize,
     pub active_profile_obj: usize,
@@ -261,6 +281,7 @@ impl Registry {
             persistent_names: HashMap::new(),
             form_overrides: HashMap::new(),
             fit_overrides: HashMap::new(),
+            snapshots: HashMap::new(),
             screen_tables: HashMap::new(),
             last_screen_table: 0,
             active_profile_obj: 0,
@@ -402,6 +423,7 @@ impl Registry {
         self.players.remove(&ptr);
         self.form_overrides.remove(&ptr);
         self.fit_overrides.remove(&ptr);
+        self.snapshots.remove(&ptr);
         for tbl in self.screen_tables.values_mut() {
             tbl.players.retain(|&p| p != ptr);
         }
@@ -447,6 +469,7 @@ impl Registry {
         self.players.clear();
         self.form_overrides.clear();
         self.fit_overrides.clear();
+        self.snapshots.clear();
         self.screen_tables.clear();
         self.last_screen_table = 0;
         self.active_profile_obj = 0;
@@ -645,6 +668,58 @@ pub unsafe fn read_cstring_a(addr: usize) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+pub unsafe fn read_full_name(player_ptr: usize) -> String {
+    if player_ptr < 0x10000 {
+        return String::new();
+    }
+    let flags = *((player_ptr + OFF_FLAGS) as *const u32);
+    let (f_off, l_off) = if (flags & 4) != 0 {
+        (OFF_FIRST_NAME_ALT4, OFF_LAST_NAME_ALT4)
+    } else if (flags & 2) != 0 {
+        (OFF_FIRST_NAME_ALT2, OFF_LAST_NAME_ALT2)
+    } else {
+        (OFF_FIRST_NAME_DEFAULT, OFF_LAST_NAME_DEFAULT)
+    };
+    let first = read_cstring_a(player_ptr + f_off);
+    let last = read_cstring_a(player_ptr + l_off);
+    let full = match (first.trim(), last.trim()) {
+        ("", "") => String::new(),
+        (f, "") => f.to_string(),
+        ("", l) => l.to_string(),
+        (f, l) => format!("{} {}", f, l),
+    };
+    if full.is_empty() {
+        format!("Player_{:X}", player_ptr & 0xFFFF)
+    } else {
+        full
+    }
+}
+
+/// Checks retirement bits at OFF_RETIRE_FLAGS (0x31C) when (OFF_FLAGS & 8) != 0.
+/// Bits: 0x040..0x100 = FC/OD/T20 (incl. Intl T20I retirements), 0x200..0x800 = Intl formats.
+/// In IPL/Franchise mode, players retired from International formats (e.g. Virat Kohli, Rohit Sharma)
+/// still play IPL, so only exclude players completely retired from all 6 format bits (0xFC0).
+pub unsafe fn is_retired_for_format(player_ptr: usize, ipl_mode: bool, intl_format: u8) -> bool {
+    if player_ptr < 0x10000 {
+        return false;
+    }
+    let flags = *((player_ptr + OFF_FLAGS) as *const u32);
+    if (flags & 8) == 0 {
+        return false;
+    }
+    let ret = *((player_ptr + OFF_RETIRE_FLAGS) as *const u32);
+    if ipl_mode {
+        (ret & 0xFC0) == 0xFC0
+    } else {
+        match intl_format {
+            1 => (ret & 0x240) != 0,
+            2 => (ret & 0x480) != 0,
+            3 => (ret & 0x900) != 0,
+            _ => (ret & 0xE00) == 0xE00 || (ret & 0x1C0) == 0x1C0,
+        }
+    }
+}
+
 pub unsafe fn read_first_name(player_ptr: usize) -> String {
     if player_ptr < 0x10000 {
         return String::new();
@@ -807,6 +882,78 @@ pub unsafe fn heal_player(player_ptr: usize) {
     *((player_ptr + OFF_INJURY_DAYS) as *mut i32) = 0;
     set_fitness_pct(player_ptr, 100);
     mark_modified(player_ptr);
+}
+
+pub unsafe fn save_player_snapshot(player_ptr: usize) {
+    if player_ptr < 0x10000 {
+        return;
+    }
+    let snap = PlayerSnapshot {
+        bat_ab: *((player_ptr + OFF_BAT_ABILITY) as *const i32),
+        bowl_ab: *((player_ptr + OFF_BOWL_ABILITY) as *const i32),
+        bat_aggr_fc: *((player_ptr + OFF_BAT_AGGR_FC) as *const i32),
+        bat_aggr_od: *((player_ptr + OFF_BAT_AGGR_OD) as *const i32),
+        bowl_aggr_fc: *((player_ptr + OFF_BOWL_AGGR_FC) as *const i32),
+        bowl_aggr_od: *((player_ptr + OFF_BOWL_AGGR_OD) as *const i32),
+        fielding: *((player_ptr + OFF_FIELDING) as *const i32),
+        catching: *((player_ptr + OFF_CATCHING) as *const i32),
+        fitness_raw: *((player_ptr + OFF_FITNESS_BITS) as *const u32),
+        bat_form: *((player_ptr + OFF_BAT_FORM) as *const u8),
+        bowl_form: *((player_ptr + OFF_BOWL_FORM) as *const u8),
+        injury_ban: *((player_ptr + OFF_INJURY_BAN) as *const u32),
+        injury_days: *((player_ptr + OFF_INJURY_DAYS) as *const i32),
+    };
+    with_registry(|reg| {
+        reg.snapshots.insert(player_ptr, snap);
+    });
+}
+
+pub fn has_player_snapshot(player_ptr: usize) -> bool {
+    with_registry(|reg| reg.snapshots.contains_key(&player_ptr))
+}
+
+pub unsafe fn restore_player_snapshot(player_ptr: usize) -> bool {
+    if player_ptr < 0x10000 {
+        return false;
+    }
+    let Some(snap) = with_registry(|reg| reg.snapshots.get(&player_ptr).cloned()) else {
+        return false;
+    };
+    *((player_ptr + OFF_BAT_ABILITY) as *mut i32) = snap.bat_ab;
+    *((player_ptr + OFF_BOWL_ABILITY) as *mut i32) = snap.bowl_ab;
+    *((player_ptr + OFF_BAT_AGGR_FC) as *mut i32) = snap.bat_aggr_fc;
+    *((player_ptr + OFF_BAT_AGGR_OD) as *mut i32) = snap.bat_aggr_od;
+    *((player_ptr + OFF_BOWL_AGGR_FC) as *mut i32) = snap.bowl_aggr_fc;
+    *((player_ptr + OFF_BOWL_AGGR_OD) as *mut i32) = snap.bowl_aggr_od;
+    *((player_ptr + OFF_FIELDING) as *mut i32) = snap.fielding;
+    *((player_ptr + OFF_CATCHING) as *mut i32) = snap.catching;
+    *((player_ptr + OFF_FITNESS_BITS) as *mut u32) = snap.fitness_raw;
+    *((player_ptr + OFF_BAT_FORM) as *mut u8) = snap.bat_form;
+    *((player_ptr + OFF_BOWL_FORM) as *mut u8) = snap.bowl_form;
+    *((player_ptr + OFF_INJURY_BAN) as *mut u32) = snap.injury_ban;
+    *((player_ptr + OFF_INJURY_DAYS) as *mut i32) = snap.injury_days;
+    mark_modified(player_ptr);
+    with_registry(|reg| {
+        reg.form_overrides.remove(&player_ptr);
+        reg.fit_overrides.remove(&player_ptr);
+        if let Some(p) = reg.players.get_mut(&player_ptr) {
+            p.bat_form_override = None;
+            p.bowl_form_override = None;
+        }
+        reg.sync_match_mod_flags();
+    });
+    true
+}
+
+pub unsafe fn apply_team_preset_pct(player_ptr: usize, pct: i32) {
+    if player_ptr < 0x10000 {
+        return;
+    }
+    let clamped = pct.clamp(1, 1600);
+    set_stat_pct(player_ptr, OFF_BAT_ABILITY, clamped, 1600);
+    set_stat_pct(player_ptr, OFF_BOWL_ABILITY, clamped, 1600);
+    set_stat_pct(player_ptr, OFF_FIELDING, clamped.min(100), 100);
+    set_stat_pct(player_ptr, OFF_CATCHING, clamped.min(100), 100);
 }
 
 pub unsafe fn apply_god_mode_all_stats(player_ptr: usize, pct: i32) {

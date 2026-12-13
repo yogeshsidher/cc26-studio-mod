@@ -14,6 +14,7 @@ mod forwards;
 mod gl_ui;
 mod logger;
 mod player;
+mod sim;
 mod ui;
 
 use retour::RawDetour;
@@ -50,6 +51,7 @@ const VA_PLAYER_RETIRE_BASE: [usize; 6] = [
 // Database & Team & Rules hooks
 const VA_DB_LOAD_ALL: usize = 0x14026_4E10;
 const VA_TEAM_GET_BUDGET_REM: usize = 0x1402D_5380;
+const VA_TEAM_ADD_PLAYER: usize = 0x1402B_B070;
 const VA_TEAM_GET_SQUAD_PLAYER: usize = 0x1402B_B150;
 const VA_TEAM_GET_COACH_OBJ: usize = 0x1402B_C260;
 const VA_TEAM_GET_FIELD_OBJ: usize = 0x1402B_C2D0;
@@ -75,7 +77,9 @@ const VA_DB_LOOKUP_PLAYER: usize = 0x14028_8F40; // CrPlayerDatabase::lookup
 const VA_PLIST_CTOR: usize = 0x14019_1050;       // GPlayersList::ctor(this, table_name, ...)
 const VA_PLIST_DTOR: usize = 0x14019_1810;       // GPlayersList::~GPlayersList
 const VA_PLIST_POPULATE: usize = 0x14019_1C90;   // GPlayersList::populate
+const VA_PLIST_PLACEHOLDERS: usize = 0x14019_4000; // GPlayersList::fill_placeholders (clears players)
 const VA_PLIST_ADD_ROW: usize = 0x14019_4B50;    // GPlayersList::add_player_row(this, player)
+const VA_STR_HASH: usize = 0x14038_5F80;         // FUN_140385f80(const char*) -> u32 key id
 const VA_PLAYER_AGE: usize = 0x14028_DA60;       // CrPlayer::age_years(player) -> i32
 const VA_PLAYER_CUR_BAT: usize = 0x14029_2190;   // CrPlayer::cur_bat_q12(player, &mut i32)
 const VA_PLAYER_PEAK_BAT: usize = 0x1402E_D6D0;  // CrPlayer::proj_bat_q12(player, &mut u32, age)
@@ -123,6 +127,11 @@ unsafe impl Sync for SdlOrig {}
 static SDL_ORIG: OnceLock<Option<SdlOrig>> = OnceLock::new();
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static EXE_BASE: OnceLock<usize> = OnceLock::new();
+
+#[inline]
+pub(crate) fn exe_base() -> usize {
+    *EXE_BASE.get().unwrap_or(&0)
+}
 
 // Global rule mod toggles
 pub(crate) static MOD_UNLIMITED_OVERSEAS: AtomicBool = AtomicBool::new(false);
@@ -193,7 +202,9 @@ type SetInjuryFn = unsafe extern "C" fn(usize, u32);
 type DbLookupPlayerFn = unsafe extern "C" fn(usize, u16, *mut usize);
 type PListCtorFn = unsafe extern "C" fn(usize, *const c_char, u32, u8, u32, u32) -> usize;
 type PListPopulateFn = unsafe extern "C" fn(usize);
+type PListPlaceholdersFn = unsafe extern "C" fn(usize) -> usize;
 type PListAddRowFn = unsafe extern "C" fn(usize, usize);
+type StrHashFn = unsafe extern "C" fn(*const c_char) -> u32;
 type PlayerAgeFn = unsafe extern "C" fn(usize) -> i32;
 type PlayerCurSkillFn = unsafe extern "C" fn(usize, *mut i32) -> *mut i32;
 type PlayerProjSkillFn = unsafe extern "C" fn(usize, *mut u32, i32) -> *mut u32;
@@ -230,6 +241,7 @@ static TRAMP_SET_INJURY: OnceLock<SetInjuryFn> = OnceLock::new();
 static TRAMP_PLIST_CTOR: OnceLock<PListCtorFn> = OnceLock::new();
 static TRAMP_PLIST_DTOR: OnceLock<DtorFn> = OnceLock::new();
 static TRAMP_PLIST_POPULATE: OnceLock<PListPopulateFn> = OnceLock::new();
+static TRAMP_PLIST_PLACEHOLDERS: OnceLock<PListPlaceholdersFn> = OnceLock::new();
 static TRAMP_PLIST_ADD_ROW: OnceLock<PListAddRowFn> = OnceLock::new();
 static TRAMP_COACH_ASSIGN: OnceLock<CoachAssignFn> = OnceLock::new();
 static TRAMP_RETIRE: [OnceLock<PlayerFlagSetFn>; 6] = [
@@ -935,6 +947,25 @@ unsafe extern "C" fn hk_coach_assign(
     }
 }
 
+unsafe extern "C" fn hk_plist_placeholders(this: usize) -> usize {
+    if this > 0x10000 {
+        let mode = *((this + 0x340) as *const i32);
+        let team_ptr = *((this + 0x350) as *const usize);
+        player::with_registry(|reg| {
+            reg.seq += 1;
+            let seq = reg.seq;
+            if let Some(tbl) = reg.screen_tables.get_mut(&this) {
+                tbl.players.clear();
+                tbl.mode = mode;
+                tbl.team_ptr = team_ptr;
+                tbl.seq = seq;
+            }
+            reg.last_screen_table = this;
+        });
+    }
+    TRAMP_PLIST_PLACEHOLDERS.get().map_or(1, |f| f(this))
+}
+
 unsafe extern "C" fn hk_plist_add_row(this: usize, player_ptr: usize) {
     if this > 0x10000 && player_ptr > 0x10000 {
         let pid = player::read_player_id(player_ptr);
@@ -1130,6 +1161,8 @@ unsafe fn install_game_hooks() {
     install_one(exe_base + (VA_PLIST_CTOR - IMAGE_BASE), hk_plist_ctor as *const (), &TRAMP_PLIST_CTOR);
     install_one(exe_base + (VA_PLIST_DTOR - IMAGE_BASE), hk_plist_dtor as *const (), &TRAMP_PLIST_DTOR);
     install_one(exe_base + (VA_PLIST_POPULATE - IMAGE_BASE), hk_plist_populate as *const (), &TRAMP_PLIST_POPULATE);
+    install_one(exe_base + (VA_PLIST_PLACEHOLDERS - IMAGE_BASE), hk_plist_placeholders as *const (), &TRAMP_PLIST_PLACEHOLDERS);
+    sim::install_hooks(exe_base, install_one, install_one, install_one, install_one, install_one, install_one, install_one);
     install_one(exe_base + (VA_PLIST_ADD_ROW - IMAGE_BASE), hk_plist_add_row as *const (), &TRAMP_PLIST_ADD_ROW);
     install_one(exe_base + (VA_COACH_ASSIGN_SESSION - IMAGE_BASE), hk_coach_assign as *const (), &TRAMP_COACH_ASSIGN);
     let retire_hooks: [*const (); 6] = [
@@ -1146,6 +1179,11 @@ unsafe fn install_game_hooks() {
 
     // Load persistent Never Out / Every Ball Wicket player flags at startup
     player::with_registry(|_| {});
+
+    // Load persistent Career Logger flags at startup
+    let (log_on, log_my_only) = logger::load_config_flags();
+    MOD_LOGGER_ENABLED.store(log_on, Ordering::Relaxed);
+    MOD_LOGGER_MY_ONLY.store(log_my_only, Ordering::Relaxed);
 }
 
 unsafe fn replace_loaded_players(entries: Vec<(usize, Option<String>)>) -> usize {
@@ -1256,22 +1294,71 @@ pub(crate) unsafe fn search_all_db_players(query: &str, limit: usize) -> usize {
     replace_loaded_players(matched)
 }
 
+pub(crate) unsafe fn get_all_db_teams(ipl_mode: bool) -> Vec<player::TeamInfo> {
+    let Some(&base) = EXE_BASE.get() else {
+        return Vec::new();
+    };
+    let db = get_active_db();
+    if db <= 0x10000 {
+        return Vec::new();
+    }
+    let teams_db = db + 0x228;
+    let lookup: unsafe extern "C" fn(usize, u16, *mut usize) -> i32 =
+        std::mem::transmute(base + (0x1402E_1A40usize - IMAGE_BASE));
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for tid in 1u16..=512u16 {
+        let mut t_ptr: usize = 0;
+        if lookup(teams_db, tid, &mut t_ptr) != 0 && t_ptr > 0x10000 && !seen.contains(&t_ptr) {
+            seen.push(t_ptr);
+            let info = classify_team(t_ptr);
+            if info.squad_count > 0 && !info.name.is_empty() {
+                out.push(info);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let rank = |k: player::TeamKind| -> u8 {
+            if ipl_mode {
+                match k {
+                    player::TeamKind::Ipl => 0,
+                    player::TeamKind::FranchiseT20 => 1,
+                    player::TeamKind::DomesticClub => 2,
+                    player::TeamKind::International => 3,
+                }
+            } else {
+                match k {
+                    player::TeamKind::International => 0,
+                    player::TeamKind::DomesticClub => 1,
+                    player::TeamKind::Ipl => 2,
+                    player::TeamKind::FranchiseT20 => 3,
+                }
+            }
+        };
+        rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
 pub(crate) unsafe fn load_custom_players_to_drawer(ptrs: &[usize]) -> usize {
     let entries: Vec<(usize, Option<String>)> = ptrs
         .iter()
         .copied()
         .filter(|&p| p > 0x10000)
-        .map(|p| (p, Some(player::read_first_name(p))))
+        .map(|p| (p, Some(player::read_full_name(p))))
         .collect();
     replace_loaded_players(entries)
 }
 
 fn friendly_table_tag(tag: &str) -> &str {
     match tag {
+        "dtContractPlayer" | "dtContractPlayerInfo" => "Contracts / Retention",
+        "dtContractOtherOffer" | "dtContractOtherOffers" => "Other Offers",
+        "dtTransferSquad" => "Auction / Transfer Pool",
+        "dtTransferOffer" => "Transfer Offers",
         "dtTeamSelectionReserves" => "Selection Reserves",
         "dtTeamSelectionTeam" => "Selection XI",
         "dtTeamSelectionOpponent" => "Opponent XI",
-        "dtTransferSquad" => "Transfer / Contract Pool",
         "dtPlayerAvgsPlayers" => "Averages / Domestic List",
         "dtPlayerAvgsTestTeam" => "National Pool",
         "dtClubInfoSquad" => "Club Squad",
@@ -1279,50 +1366,129 @@ fn friendly_table_tag(tag: &str) -> &str {
     }
 }
 
-pub(crate) unsafe fn get_screen_scout_lists() -> Vec<(String, Vec<usize>)> {
-    player::with_registry(|reg| {
-        let mut tables: Vec<_> = reg
-            .screen_tables
-            .values()
-            .filter(|t| !t.players.is_empty())
-            .cloned()
-            .collect();
-        // Priority: Reserves/Transfers/Pool first, then recency
-        let rank = |tag: &str| -> u8 {
-            match tag {
-                "dtTeamSelectionReserves" => 0,
-                "dtTransferSquad" => 1,
-                "dtPlayerAvgsPlayers" => 2,
-                "dtPlayerAvgsTestTeam" => 3,
-                "dtTeamSelectionTeam" => 4,
-                "dtClubInfoSquad" => 5,
-                "dtTeamSelectionOpponent" => 8,
-                _ => 6,
-            }
-        };
-        tables.sort_by(|a, b| rank(&a.tag).cmp(&rank(&b.tag)).then_with(|| b.seq.cmp(&a.seq)));
+#[derive(Clone, Debug)]
+pub(crate) struct ScreenListInfo {
+    pub label: String,
+    pub tag: String,
+    pub mode: i32,
+    pub team_ptr: usize,
+    pub players: Vec<usize>,
+    pub seq: u64,
+}
 
-        let mut out: Vec<(String, Vec<usize>)> = Vec::new();
-        for t in &tables {
-            out.push((friendly_table_tag(&t.tag).to_string(), t.players.clone()));
+/// Reads the live visible FDataRow items directly from an active GPlayersList* object.
+/// Matches CC26's own row lookup (cc.c:178158 / cc.c:280558):
+///   count = tbl->vtable[1](tbl)
+///   row   = tbl->vtable[4](tbl, i)
+///   ptr   = row->vtable[7](row, &hash("data"))
+unsafe fn read_live_table_players(tbl_ptr: usize) -> Option<Vec<usize>> {
+    if tbl_ptr <= 0x10000 {
+        return None;
+    }
+    let Some(&base) = EXE_BASE.get() else {
+        return None;
+    };
+    let vt = *(tbl_ptr as *const usize);
+    if vt <= 0x10000 {
+        return None;
+    }
+    type GetCountFn = unsafe extern "C" fn(usize) -> i32;
+    type GetRowFn = unsafe extern "C" fn(usize, i32) -> usize;
+    type RowGetPtrFn = unsafe extern "C" fn(usize, *const u32) -> usize;
+
+    let get_count: GetCountFn = std::mem::transmute(*((vt + 0x08) as *const usize));
+    let get_row: GetRowFn = std::mem::transmute(*((vt + 0x20) as *const usize));
+    let str_hash: StrHashFn = std::mem::transmute(base + (VA_STR_HASH - IMAGE_BASE));
+    let data_key = str_hash(b"data\0".as_ptr() as *const c_char);
+
+    let count = get_count(tbl_ptr);
+    if count < 0 || count > 4096 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    let mut seen = std::collections::HashSet::with_capacity(count as usize);
+    for i in 0..count {
+        let row = get_row(tbl_ptr, i);
+        if row <= 0x10000 {
+            continue;
         }
-        if tables.len() > 1 {
-            let mut merged = Vec::new();
-            for t in &tables {
-                if t.tag != "dtTeamSelectionOpponent" {
-                    for &p in &t.players {
-                        if !merged.contains(&p) {
-                            merged.push(p);
-                        }
-                    }
-                }
-            }
-            if !merged.is_empty() {
-                out.insert(0, ("All Active Screen Lists".to_string(), merged));
+        let r_vt = *(row as *const usize);
+        if r_vt <= 0x10000 {
+            continue;
+        }
+        let get_ptr: RowGetPtrFn = std::mem::transmute(*((r_vt + 0x38) as *const usize));
+        let p_ptr = get_ptr(row, &data_key);
+        if p_ptr > 0x10000 && player::read_player_id(p_ptr) != 0 && seen.insert(p_ptr) {
+            out.push(p_ptr);
+        }
+    }
+    Some(out)
+}
+
+pub(crate) unsafe fn get_screen_scout_lists() -> (u64, Vec<ScreenListInfo>) {
+    let (active_ptr, reg_seq, snapshot): (usize, u64, Vec<(usize, player::ScreenTable)>) =
+        player::with_registry(|reg| {
+            let list = reg
+                .screen_tables
+                .iter()
+                .map(|(&ptr, t)| (ptr, t.clone()))
+                .collect();
+            (reg.last_screen_table, reg.seq, list)
+        });
+
+    let mut tables: Vec<(usize, ScreenListInfo)> = Vec::new();
+    for (ptr, t) in snapshot {
+        // Read directly from the live in-memory FDataRow table so sorting, filtering,
+        // round changes, and placeholder clears are reflected 1:1 with the game screen.
+        let players = match read_live_table_players(ptr) {
+            Some(live) => live,
+            None => t.players.clone(),
+        };
+        if players.is_empty() {
+            continue;
+        }
+        let mode = *((ptr + 0x340) as *const i32);
+        let team_ptr = *((ptr + 0x350) as *const usize);
+        tables.push((
+            ptr,
+            ScreenListInfo {
+                label: friendly_table_tag(&t.tag).to_string(),
+                tag: t.tag,
+                mode,
+                team_ptr,
+                players,
+                seq: t.seq,
+            },
+        ));
+    }
+
+    // Active / most-recently-populated screen table ALWAYS comes first (never merged with old screens).
+    let rank = |ptr: usize, info: &ScreenListInfo| -> u8 {
+        if ptr == active_ptr {
+            0
+        } else {
+            match info.tag.as_str() {
+                "dtTransferSquad" => 1,
+                "dtContractPlayer" | "dtContractPlayerInfo" => 2,
+                "dtContractOtherOffer" | "dtContractOtherOffers" => 3,
+                "dtTransferOffer" => 4,
+                "dtTeamSelectionReserves" => 5,
+                "dtPlayerAvgsPlayers" => 6,
+                "dtPlayerAvgsTestTeam" => 7,
+                "dtTeamSelectionTeam" => 8,
+                "dtClubInfoSquad" => 9,
+                "dtTeamSelectionOpponent" => 11,
+                _ => 10,
             }
         }
-        out
-    })
+    };
+    tables.sort_by(|(pa, a), (pb, b)| {
+        rank(*pa, a)
+            .cmp(&rank(*pb, b))
+            .then_with(|| b.seq.cmp(&a.seq))
+    });
+
+    (reg_seq, tables.into_iter().map(|(_, info)| info).collect())
 }
 
 pub(crate) unsafe fn get_team_players_raw(team_ptr: usize) -> Vec<usize> {
@@ -1562,6 +1728,298 @@ fn bowl_q12_to_score(q12: i32) -> f32 {
     ((105.0 - raw) * 1.15).clamp(0.0, 200.0)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlayerSnapshotAttrs {
+    pub age: i32,
+    pub bat_cur: i32,
+    pub bat_peak: i32,
+    pub bowl_cur: i32,
+    pub bowl_peak: i32,
+    pub fit_pct: i32,
+    pub bat_form: i32,
+    pub bowl_form: i32,
+    pub growth_tier: u8,
+}
+
+pub(crate) unsafe fn read_player_snapshot_attrs(p_ptr: usize) -> Option<PlayerSnapshotAttrs> {
+    if p_ptr <= 0x10000 {
+        return None;
+    }
+    let &base = EXE_BASE.get()?;
+    let get_age: PlayerAgeFn = std::mem::transmute(base + (VA_PLAYER_AGE - IMAGE_BASE));
+    let get_cur_bat: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BAT - IMAGE_BASE));
+    let get_peak_bat: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BAT - IMAGE_BASE));
+    let get_cur_bowl: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BOWL - IMAGE_BASE));
+    let get_peak_bowl: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BOWL - IMAGE_BASE));
+
+    let age = get_age(p_ptr).clamp(15, 60);
+    let flags = *((p_ptr + player::OFF_FLAGS) as *const u32);
+    let mut cur_bat_q = 0i32;
+    get_cur_bat(p_ptr, &mut cur_bat_q);
+    let mut cur_bowl_q = 0i32;
+    get_cur_bowl(p_ptr, &mut cur_bowl_q);
+
+    let mut peak_bat_q = 0u32;
+    let mut peak_bowl_q = 0u32;
+    if age < 27 {
+        get_peak_bat(p_ptr, &mut peak_bat_q, 27);
+        get_peak_bowl(p_ptr, &mut peak_bowl_q, 27);
+    } else {
+        peak_bat_q = cur_bat_q.max(0) as u32;
+        peak_bowl_q = cur_bowl_q.max(0) as u32;
+    }
+
+    let bat_cur = (cur_bat_q.max(0) as f32 / 4096.0).round() as i32;
+    let mut bat_peak = ((peak_bat_q as i32).max(0) as f32 / 4096.0).round() as i32;
+    let bowl_cur = bowl_q12_to_score(cur_bowl_q).round() as i32;
+    let mut bowl_peak = bowl_q12_to_score(peak_bowl_q as i32).round() as i32;
+    if (flags & 8) != 0 || age >= 27 {
+        bat_peak = bat_peak.max(bat_cur);
+        bowl_peak = bowl_peak.max(bowl_cur);
+    }
+
+    Some(PlayerSnapshotAttrs {
+        age,
+        bat_cur,
+        bat_peak,
+        bowl_cur,
+        bowl_peak,
+        fit_pct: player::get_scaled_bitfield_pct(p_ptr, player::OFF_FITNESS_BITS, 11, 0x7FF),
+        bat_form: player::get_form_pct(p_ptr, player::OFF_BAT_FORM),
+        bowl_form: player::get_form_pct(p_ptr, player::OFF_BOWL_FORM),
+        growth_tier: player::get_raw_bits(p_ptr, player::OFF_PRODIGY_TRAIT, 0, 0x7) as u8,
+    })
+}
+
+pub(crate) unsafe fn read_player_worth(p_ptr: usize, comp: u32, is_t20: i32) -> i32 {
+    if p_ptr <= 0x10000 {
+        return 0;
+    }
+    TRAMP_PLAYER_WORTH.get().map_or(0, |f| f(p_ptr, comp, is_t20))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IplTeamNeeds {
+    pub squad_ptrs: std::collections::HashSet<usize>,
+    pub wk: usize,
+    pub ar: usize,
+    pub ovs: usize,
+    pub need_wk: usize,
+    pub need_bat: usize,
+    pub need_ar: usize,
+    pub need_pace: usize,
+    pub need_spin: usize,
+    pub max_ovs_sq: usize,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IplAdvice {
+    pub report: player::ScoutReport,
+    pub in_my_squad: bool,
+    pub role_bucket: &'static str,
+    pub worth: i32,
+    pub fit_score: i32,
+    pub action: &'static str,
+    pub reason: String,
+}
+
+fn role_bucket_of(r: &player::ScoutReport) -> &'static str {
+    if r.is_keeper {
+        "WK"
+    } else if r.is_ar {
+        "AR"
+    } else if r.is_bowl {
+        if r.role_label.contains("Spin") {
+            "SPIN"
+        } else {
+            "PACE"
+        }
+    } else {
+        "BAT"
+    }
+}
+
+pub(crate) unsafe fn analyze_ipl_team_needs(team_ptr: usize) -> IplTeamNeeds {
+    let squad_raw = get_team_players_raw(team_ptr);
+    let squad_ptrs: std::collections::HashSet<usize> = squad_raw.iter().copied().filter(|&p| p > 0x10000).collect();
+    let reps = evaluate_scout_list(&squad_raw, true, 0, team_ptr);
+    let (mut wk, mut bat, mut ar, mut pace, mut spin, mut ovs) = (0, 0, 0, 0, 0, 0);
+    for r in &reps {
+        if r.is_overseas {
+            ovs += 1;
+        }
+        match role_bucket_of(r) {
+            "WK" => wk += 1,
+            "AR" => ar += 1,
+            "SPIN" => spin += 1,
+            "PACE" => pace += 1,
+            _ => bat += 1,
+        }
+    }
+    // Balanced 18-man T20/IPL squad targets: 2 WK, 6 BAT, 3 AR, 4 PACE, 3 SPIN
+    let need_wk = 2usize.saturating_sub(wk);
+    let need_bat = 6usize.saturating_sub(bat);
+    let need_ar = 3usize.saturating_sub(ar);
+    let need_pace = 4usize.saturating_sub(pace);
+    let need_spin = 3usize.saturating_sub(spin);
+    let max_ovs_sq = if MOD_UNLIMITED_OVERSEAS.load(Ordering::Relaxed) {
+        18
+    } else {
+        6
+    };
+    let budget_rem = if team_ptr > 0x10000 {
+        let info = classify_team(team_ptr);
+        info.budget_rem
+    } else {
+        0
+    };
+    let purse_str = if budget_rem >= 1_000_000 {
+        format!(" • Purse {:.1}M", budget_rem as f32 / 1_000_000.0)
+    } else if budget_rem >= 1_000 {
+        format!(" • Purse {}k", budget_rem / 1_000)
+    } else {
+        String::new()
+    };
+
+    let mut gaps = Vec::new();
+    if need_wk > 0 { gaps.push(format!("+{} WK", need_wk)); }
+    if need_bat > 0 { gaps.push(format!("+{} BAT", need_bat)); }
+    if need_ar > 0 { gaps.push(format!("+{} AR", need_ar)); }
+    if need_pace > 0 { gaps.push(format!("+{} PACE", need_pace)); }
+    if need_spin > 0 { gaps.push(format!("+{} SPIN", need_spin)); }
+
+    let summary = if gaps.is_empty() {
+        format!("SQ {} • Balanced! (OVS {}/{}){}", reps.len(), ovs, max_ovs_sq, purse_str)
+    } else {
+        format!("SQ {} • Need: {}  (OVS {}/{}){}", reps.len(), gaps.join(" • "), ovs, max_ovs_sq, purse_str)
+    };
+
+    IplTeamNeeds {
+        squad_ptrs,
+        wk,
+        ar,
+        ovs,
+        need_wk,
+        need_bat,
+        need_ar,
+        need_pace,
+        need_spin,
+        max_ovs_sq,
+        summary,
+    }
+}
+
+pub(crate) unsafe fn build_ipl_advice_list(
+    reports: &[player::ScoutReport],
+    needs: &IplTeamNeeds,
+    retain_view: bool,
+) -> Vec<IplAdvice> {
+    let mut out = Vec::with_capacity(reports.len());
+    for r in reports {
+        let in_my_squad = needs.squad_ptrs.contains(&r.ptr);
+        let bucket = role_bucket_of(r);
+        let worth = read_player_worth(r.ptr, 0, 1).max(0);
+
+        let gap = match bucket {
+            "WK" => needs.need_wk,
+            "AR" => needs.need_ar,
+            "PACE" => needs.need_pace,
+            "SPIN" => needs.need_spin,
+            _ => needs.need_bat,
+        };
+
+        let mut bonus = 0i32;
+        let mut reason_parts: Vec<String> = Vec::new();
+        if gap > 0 {
+            let b = match bucket {
+                "WK" => 14,
+                "AR" | "PACE" | "SPIN" => 10,
+                _ => 6,
+            };
+            bonus += b;
+            reason_parts.push(format!("Fills {} gap", bucket));
+        }
+        if !r.is_overseas {
+            bonus += 5;
+        } else if needs.ovs >= needs.max_ovs_sq {
+            bonus -= 10;
+            reason_parts.push("OVS cap full".to_string());
+        } else if r.peak_ovr < 72 {
+            bonus -= 6;
+            reason_parts.push("Weak OVS slot".to_string());
+        }
+        if r.age <= 23 && r.peak_ovr >= 72 {
+            bonus += 6;
+            reason_parts.push("Young upside".to_string());
+        } else if r.age >= 33 && r.cur_ovr < 74 {
+            bonus -= 6;
+            reason_parts.push("Aging".to_string());
+        }
+        if r.injured {
+            bonus -= 8;
+            reason_parts.push("Injured".to_string());
+        }
+
+        let fit_score = (r.invest_score + bonus).clamp(0, 125);
+
+        let action = if retain_view || in_my_squad {
+            // Retention decision for players currently in your squad (or on contract renewal screen)
+            let is_scarce = (bucket == "WK" && needs.wk <= 2) || (bucket == "AR" && needs.ar <= 2);
+            if r.injured && r.cur_ovr < 72 {
+                "LET GO"
+            } else if r.is_overseas && (r.peak_ovr < 72 || (needs.ovs > needs.max_ovs_sq && r.cur_ovr < 76)) {
+                "LET GO"
+            } else if r.cur_ovr >= 75 || (r.age <= 24 && r.peak_ovr >= 76) || (is_scarce && r.peak_ovr >= 70) {
+                "RETAIN"
+            } else if r.peak_ovr >= 69 || (!r.is_overseas && r.cur_ovr >= 66) {
+                "RTM / BID"
+            } else {
+                "LET GO"
+            }
+        } else {
+            // Auction round / Target decision
+            if r.is_overseas && (needs.ovs >= needs.max_ovs_sq && !MOD_UNLIMITED_OVERSEAS.load(Ordering::Relaxed)) {
+                "SKIP"
+            } else if gap > 0 && (r.cur_ovr >= 72 || r.peak_ovr >= 76) && (!r.is_overseas || r.peak_ovr >= 76) {
+                "MUST BUY"
+            } else if fit_score >= 76 || (gap > 0 && r.peak_ovr >= 70) {
+                "TARGET"
+            } else if (!r.is_overseas && r.age <= 24 && r.peak_ovr >= 68) || r.peak_ovr >= 71 {
+                "VALUE"
+            } else {
+                "SKIP"
+            }
+        };
+
+        if reason_parts.is_empty() {
+            let tag = match action {
+                "RETAIN" => format!("Core {} • Peak {}", bucket, r.peak_ovr),
+                "RTM / BID" => format!("Buy back if cheap • Peak {}", r.peak_ovr),
+                "LET GO" => format!("Replace in auction • Peak {}", r.peak_ovr),
+                "MUST BUY" => format!("Urgent {} • Now {}", bucket, r.cur_ovr),
+                "TARGET" => format!("Strong {} fit • Peak {}", bucket, r.peak_ovr),
+                "VALUE" => format!("Budget {} • Age {}", bucket, r.age),
+                _ => format!("Low fit • {}", if r.is_overseas { "OVS slot" } else { "depth" }),
+            };
+            reason_parts.push(tag);
+        } else {
+            reason_parts.push(format!("Peak {}", r.peak_ovr));
+        }
+
+        out.push(IplAdvice {
+            report: r.clone(),
+            in_my_squad,
+            role_bucket: bucket,
+            worth,
+            fit_score,
+            action,
+            reason: reason_parts.join(" • "),
+        });
+    }
+    out
+}
+
 pub(crate) unsafe fn evaluate_scout_list(
     ptrs: &[usize],
     ipl_mode: bool,
@@ -1595,7 +2053,7 @@ pub(crate) unsafe fn evaluate_scout_list(
         if p_ptr <= 0x10000 {
             continue;
         }
-        let name = player::read_first_name(p_ptr);
+        let name = player::read_full_name(p_ptr);
         let age = get_age(p_ptr).clamp(15, 60);
         let flags = *((p_ptr + player::OFF_FLAGS) as *const u32);
         let mut cur_bat_q = 0i32;
@@ -1640,7 +2098,8 @@ pub(crate) unsafe fn evaluate_scout_list(
         let is_keeper = player::is_keeper(p_ptr);
         let fc_ord = player::get_raw_bits(p_ptr, player::OFF_BAT_ORDER, 0, 0x7);
         let bowl_flags = *((p_ptr + player::OFF_BOWL_TRAIT_FLAGS) as *const u32);
-        let is_spin = (bowl_flags & 3) == 1 || (bowl_flags & 3) == 2;
+        let bowl_style = (bowl_flags >> 11) & 7;
+        let is_spin = bowl_style <= 1;
 
         let mut is_bat = false;
         let mut is_bowl = false;
@@ -2012,25 +2471,67 @@ pub(crate) unsafe fn collect_all_my_squad_ptrs() -> Vec<usize> {
     out
 }
 
+pub(crate) unsafe fn pickup_players_to_team(team_ptr: usize, ptrs: &[usize]) -> usize {
+    if team_ptr <= 0x10000 {
+        return 0;
+    }
+    let Some(&base) = EXE_BASE.get() else {
+        return 0;
+    };
+    type TeamAddPlayerFn = unsafe extern "C" fn(usize, u16);
+    let add_fn: TeamAddPlayerFn = std::mem::transmute(base + (VA_TEAM_ADD_PLAYER - IMAGE_BASE));
+    let mut existing: std::collections::HashSet<u16> = get_team_players_raw(team_ptr)
+        .into_iter()
+        .filter(|&p| p > 0x10000)
+        .map(|p| player::read_player_id(p))
+        .filter(|&id| id != 0)
+        .collect();
+    let mut added = 0usize;
+    for &p_ptr in ptrs {
+        if p_ptr <= 0x10000 {
+            continue;
+        }
+        let pid = player::read_player_id(p_ptr);
+        if pid == 0 || existing.contains(&pid) {
+            continue;
+        }
+        add_fn(team_ptr, pid);
+        existing.insert(pid);
+        added += 1;
+    }
+    added
+}
+
 pub(crate) unsafe fn pick_best_balanced_squad(
     pool_ptrs: &[usize],
     squad_size: usize,
     ipl_mode: bool,
     intl_format: u8,
     team_ptr: usize,
+    allow_supplement: bool,
 ) -> (Vec<player::ScoutReport>, String) {
-    let mut candidates_raw: Vec<usize> = pool_ptrs.iter().copied().filter(|&p| p > 0x10000).collect();
-    // Ensure at least squad_size candidates by supplementing from Squad + Nation/IPL DB Pool
-    if candidates_raw.len() < squad_size {
+    let mut candidates_raw: Vec<usize> = pool_ptrs
+        .iter()
+        .copied()
+        .filter(|&p| p > 0x10000 && !player::is_retired_for_format(p, ipl_mode, intl_format))
+        .collect();
+    // Ensure at least squad_size candidates ONLY when browsing Pool / Squad / DB (never dilute On-Screen!)
+    if allow_supplement && candidates_raw.len() < squad_size {
         for p in get_team_players_raw(team_ptr) {
-            if p > 0x10000 && !candidates_raw.contains(&p) {
+            if p > 0x10000
+                && !player::is_retired_for_format(p, ipl_mode, intl_format)
+                && !candidates_raw.contains(&p)
+            {
                 candidates_raw.push(p);
             }
         }
     }
-    if candidates_raw.len() < squad_size {
+    if allow_supplement && candidates_raw.len() < squad_size {
         for p in get_domestic_db_prospects(ipl_mode, team_ptr, 600) {
-            if p > 0x10000 && !candidates_raw.contains(&p) {
+            if p > 0x10000
+                && !player::is_retired_for_format(p, ipl_mode, intl_format)
+                && !candidates_raw.contains(&p)
+            {
                 candidates_raw.push(p);
             }
         }
@@ -2420,7 +2921,8 @@ pub unsafe extern "C" fn SDL_PollEvent(event: *mut [u8; 56]) -> c_int {
         } else if ev_type == SDL_MOUSEMOTION {
             ui.mouse_x = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]) as f32;
             ui.mouse_y = i32::from_le_bytes([ev[24], ev[25], ev[26], ev[27]]) as f32;
-            if ui.menu_open && (ui::point_in_menu(ui.mouse_x, ui.mouse_y) || ui.dragging_menu || ui.active_slider != 0) {
+            let hud_cap = !ui.menu_open && sim::SIM_ACTIVE.load(Ordering::Relaxed) && ui::point_in_sim_hud(ui.mouse_x, ui.mouse_y);
+            if hud_cap || (ui.menu_open && (ui::point_in_menu(ui.mouse_x, ui.mouse_y) || ui.dragging_menu || ui.active_slider != 0)) {
                 continue;
             }
         } else if ev_type == SDL_MOUSEBUTTONDOWN {
@@ -2431,12 +2933,14 @@ pub unsafe extern "C" fn SDL_PollEvent(event: *mut [u8; 56]) -> c_int {
                 ui.mouse_down = true;
                 ui.mouse_clicked = true;
             }
-            if ui.menu_open && ui::point_in_menu(ui.mouse_x, ui.mouse_y) {
+            let hud_cap = !ui.menu_open && sim::SIM_ACTIVE.load(Ordering::Relaxed) && ui::point_in_sim_hud(ui.mouse_x, ui.mouse_y);
+            if hud_cap || (ui.menu_open && ui::point_in_menu(ui.mouse_x, ui.mouse_y)) {
                 continue;
             }
         } else if ev_type == SDL_MOUSEBUTTONUP {
             let btn = ev[16];
-            let was_captured = ui.menu_open && (ui::point_in_menu(ui.mouse_x, ui.mouse_y) || ui.dragging_menu || ui.active_slider != 0);
+            let hud_cap = !ui.menu_open && sim::SIM_ACTIVE.load(Ordering::Relaxed) && ui::point_in_sim_hud(ui.mouse_x, ui.mouse_y);
+            let was_captured = hud_cap || (ui.menu_open && (ui::point_in_menu(ui.mouse_x, ui.mouse_y) || ui.dragging_menu || ui.active_slider != 0));
             if btn == 1 {
                 ui.mouse_down = false;
                 ui.dragging_menu = false;
@@ -2463,6 +2967,7 @@ pub unsafe extern "C" fn SDL_GL_SwapWindow(window: *mut c_void) {
         return;
     };
     install_game_hooks();
+    sim::tick_ai_sim();
 
     if MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
         let do_scan = logger::with_logger(|st| {
@@ -2475,13 +2980,18 @@ pub unsafe extern "C" fn SDL_GL_SwapWindow(window: *mut c_void) {
     }
 
     let is_open = ui::UI.lock().map(|u| u.menu_open).unwrap_or(false);
-    if is_open && gl_ui::ensure_gl(orig.gl_get_proc_address) {
+    let sim_running = sim::SIM_ACTIVE.load(Ordering::Relaxed);
+    if (is_open || sim_running) && gl_ui::ensure_gl(orig.gl_get_proc_address) {
         let mut w: c_int = 1280;
         let mut h: c_int = 720;
         if let Some(get_sz) = orig.get_window_size {
             get_sz(window, &mut w, &mut h);
         }
-        ui::draw_mod_overlay(w.max(640) as f32, h.max(480) as f32);
+        if is_open {
+            ui::draw_mod_overlay(w.max(640) as f32, h.max(480) as f32);
+        } else if sim_running {
+            ui::draw_sim_floating_hud(w.max(640) as f32, h.max(480) as f32);
+        }
     }
 
     (orig.swap_window)(window);

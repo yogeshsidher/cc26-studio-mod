@@ -3,10 +3,11 @@
 use crate::gl_ui::{theme, FontStyle, GlCanvas};
 use crate::logger;
 use crate::player::{self, TeamKind};
+use crate::sim;
 use crate::{
     apply_auto_training, assign_player_training, collect_all_my_squad_ptrs,
-    ensure_unlimited_training_sessions, evaluate_scout_list, get_domestic_db_prospects,
-    get_my_teams, get_my_teams_info, get_opponent_team, get_screen_scout_lists,
+    ensure_unlimited_training_sessions, evaluate_scout_list, get_all_db_teams,
+    get_domestic_db_prospects, get_my_teams, get_my_teams_info, get_opponent_team, get_screen_scout_lists,
     get_squad_training_plans, get_staff_session_limits, get_team_players_raw,
     load_custom_players_to_drawer, load_team_squad_players, max_team_staff_sessions,
     pick_best_balanced_squad, run_nuanced_training_session, search_all_db_players,
@@ -41,6 +42,7 @@ pub enum Tab {
     Training,
     ClubRules,
     MatchPitch,
+    AiSim,
     BulkAll,
     Logger,
 }
@@ -55,6 +57,7 @@ impl Tab {
             Tab::Training => "Auto & Unlimited Squad Training",
             Tab::ClubRules => "Board Finances & Squad Rules",
             Tab::MatchPitch => "Match Weather, Pitch & Boundaries",
+            Tab::AiSim => "Multi-Year Future AI Holiday Simulator",
             Tab::BulkAll => "Bulk Squad Overhaul Actions",
             Tab::Logger => "Multi-Year Scorecards & Trophy Logger",
         }
@@ -87,6 +90,7 @@ pub struct UiState {
     pub intl_format: u8,
     pub scout_src: u8,
     pub scout_tbl_idx: usize,
+    pub last_screen_seq: u64,
     pub scout_filter: u8,
     pub scout_sort: u8,
     pub scout_scroll: usize,
@@ -94,6 +98,9 @@ pub struct UiState {
     pub scout_best_n: usize,
     pub scout_best_picks: Vec<usize>,
     pub scout_best_summary: String,
+    pub scout_team_idx: usize,
+    pub scout_compare_ptr: usize,
+    pub sim_years: i32,
     pub train_scroll: usize,
     pub logger_scroll: usize,
     pub status_msg: String,
@@ -127,6 +134,7 @@ impl UiState {
             intl_format: 0,
             scout_src: 0,
             scout_tbl_idx: 0,
+            last_screen_seq: 0,
             scout_filter: 0,
             scout_sort: 0,
             scout_scroll: 0,
@@ -134,6 +142,9 @@ impl UiState {
             scout_best_n: 0,
             scout_best_picks: Vec::new(),
             scout_best_summary: String::new(),
+            scout_team_idx: 0,
+            scout_compare_ptr: 0,
+            sim_years: 2,
             train_scroll: 0,
             logger_scroll: 0,
             status_msg: String::new(),
@@ -143,6 +154,12 @@ impl UiState {
 
 pub static UI: Mutex<UiState> = Mutex::new(UiState::new());
 static MENU_RECT: Mutex<(f32, f32, f32, f32)> = Mutex::new((40.0, 20.0, 1120.0, 680.0));
+static HUD_RECT: Mutex<(f32, f32, f32, f32)> = Mutex::new((320.0, 10.0, 580.0, 44.0));
+
+pub fn point_in_sim_hud(x: f32, y: f32) -> bool {
+    let (hx, hy, hw, hh) = *HUD_RECT.lock().unwrap();
+    x >= hx && x <= hx + hw && y >= hy && y <= hy + hh
+}
 
 pub fn point_in_menu(x: f32, y: f32) -> bool {
     let (mx, my, mw, mh) = *MENU_RECT.lock().unwrap();
@@ -150,8 +167,8 @@ pub fn point_in_menu(x: f32, y: f32) -> bool {
 }
 
 fn compute_menu_rect(ui: &mut UiState, win_w: f32, win_h: f32) -> (f32, f32, f32, f32) {
-    let mw = (win_w - 24.0).clamp(900.0, 1140.0).min(win_w);
-    let mh = (win_h - 24.0).clamp(580.0, 686.0).min(win_h);
+    let mw = (win_w * 0.92).clamp(1040.0, 1380.0).min((win_w - 16.0).max(640.0));
+    let mh = (win_h * 0.90).clamp(620.0, 820.0).min((win_h - 16.0).max(480.0));
     let (mx, my) = match ui.user_pos {
         Some((px, py)) => (
             px.clamp(6.0, (win_w - mw - 6.0).max(6.0)),
@@ -206,10 +223,11 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
     c.elevation_shadow(mx, my, mw, mh, 16.0);
     c.rounded_rect(mx, my, mw, mh, 16.0, theme::SURFACE);
 
-    // Handle Top App Bar dragging
-    let rail_w = 186.0;
-    let drawer_w = 272.0;
-    let wx = mx + rail_w + 12.0 + drawer_w + 12.0;
+    // Adaptive Layout A: Middle Player Drawer ONLY appears on Player editing tabs!
+    let show_drawer = matches!(ui.tab, Tab::StatsForm | Tab::AgeRoles | Tab::MatchOdds);
+    let rail_w = 182.0;
+    let drawer_w = if show_drawer { 256.0 } else { 0.0 };
+    let wx = mx + rail_w + 14.0 + if show_drawer { drawer_w + 12.0 } else { 0.0 };
     let wy = my + 12.0;
     let ww = mw - (wx - mx) - 12.0;
     let close_x = wx + ww - 98.0;
@@ -231,64 +249,79 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
     }
 
     // Recompute pane coordinates after possible drag
-    let wx = mx + rail_w + 12.0 + drawer_w + 12.0;
+    let wx = mx + rail_w + 14.0 + if show_drawer { drawer_w + 12.0 } else { 0.0 };
     let wy = my + 12.0;
     let ww = mw - (wx - mx) - 12.0;
 
     // ------------------------------------------------------------------
-    // 1. LEFT NAVIGATION RAIL
+    // 1. LEFT GROUPED NAVIGATION SIDEBAR (Obsidian Telemetry Pro)
     // ------------------------------------------------------------------
-    c.rounded_rect(mx, my, rail_w, mh, 16.0, theme::SURFACE_RAIL);
-    c.rect(mx + rail_w - 16.0, my, 16.0, mh, theme::SURFACE_RAIL);
+    c.rounded_rect(mx, my, rail_w, mh, 14.0, theme::SURFACE_RAIL);
+    c.rect(mx + rail_w - 14.0, my, 14.0, mh, theme::SURFACE_RAIL);
     c.rect(mx + rail_w, my + 1.0, 1.0, mh - 2.0, theme::OUTLINE_SUBTLE);
-
-    // Outer window border drawn cleanly on top of rail edge
-    c.rounded_outline(mx, my, mw, mh, 16.0, 1.0, theme::OUTLINE);
+    c.rounded_outline(mx, my, mw, mh, 14.0, 1.0, theme::OUTLINE);
 
     // Brand Identity Card
     let bx = mx + 12.0;
     let by = my + 14.0;
     let bw = rail_w - 24.0;
-    c.rounded_rect(bx, by, bw, 58.0, 12.0, theme::SURFACE_CARD);
-    c.rounded_outline(bx, by, bw, 58.0, 12.0, 1.0, theme::OUTLINE_SUBTLE);
-    c.circle(bx + 24.0, by + 29.0, 15.0, theme::PRIMARY);
-    c.text_centered(bx + 9.0, by + 14.0, 30.0, 30.0, FontStyle::Label, "CC", theme::ON_PRIMARY);
-    c.text(bx + 46.0, by + 11.0, FontStyle::Subtitle, "CC26 STUDIO", theme::TEXT_PRIMARY);
-    c.text(bx + 46.0, by + 31.0, FontStyle::Caption, "Material Overhaul", theme::PRIMARY);
+    c.rounded_rect(bx, by, bw, 52.0, 10.0, theme::SURFACE_CARD);
+    c.rounded_outline(bx, by, bw, 52.0, 10.0, 1.0, theme::OUTLINE_SUBTLE);
+    c.circle(bx + 22.0, by + 26.0, 13.5, theme::PRIMARY);
+    c.text_centered(bx + 8.5, by + 12.5, 27.0, 27.0, FontStyle::Label, "CC", theme::ON_PRIMARY);
+    c.text(bx + 42.0, by + 10.0, FontStyle::Subtitle, "CC26 STUDIO", theme::TEXT_PRIMARY);
+    c.text(bx + 42.0, by + 29.0, FontStyle::Caption, "Telemetry Pro • v1.2", theme::PRIMARY);
 
-    let nav_items: [(Tab, &str, &str, usize); 9] = [
-        (Tab::StatsForm, "Player Stats", "Attributes & Form", 0),
-        (Tab::AgeRoles, "Age & Roles", "Coach, Fit & DOB", 1),
-        (Tab::MatchOdds, "Out & Wkt %", "Match Probability", 2),
-        (Tab::ScoutInvest, "Scout & Invest", "Intl & IPL Gems", 6),
-        (Tab::Training, "Training", "Auto & Unlimited", 7),
-        (Tab::ClubRules, "Club & Rules", "Budget & Overseas", 3),
-        (Tab::MatchPitch, "Match & Pitch", "Weather & Bounds", 4),
-        (Tab::BulkAll, "Bulk Actions", "All Squad Batch", 5),
-        (Tab::Logger, "Career Logger", "Scorecards & Cups", 8),
+    let groups: [(&str, &[(Tab, &str, &str, usize)]); 4] = [
+        ("PLAYERS", &[
+            (Tab::StatsForm, "Stats & Form", "Attributes", 0),
+            (Tab::AgeRoles, "Age & Roles", "Coach & DOB", 1),
+            (Tab::MatchOdds, "Out & Wkt %", "Dismissal Odds", 2),
+        ]),
+        ("SQUAD", &[
+            (Tab::ScoutInvest, "Scout & Editor", "Teams & Bench", 6),
+            (Tab::Training, "Training", "Auto & Limits", 7),
+            (Tab::BulkAll, "Bulk Overhaul", "Squad Presets", 5),
+        ]),
+        ("WORLD", &[
+            (Tab::ClubRules, "Club & Rules", "Board & Caps", 3),
+            (Tab::MatchPitch, "Match & Pitch", "Live HUD", 4),
+            (Tab::AiSim, "AI Simulator", "Future Years", 4),
+        ]),
+        ("DATA", &[
+            (Tab::Logger, "Career Logger", "Stories & CSV", 8),
+        ]),
     ];
 
-    for (i, &(tab, lbl, sub, icon)) in nav_items.iter().enumerate() {
-        let ny = by + 72.0 + (i as f32) * 44.0;
-        if c.md_nav_item(bx, ny, bw, 40.0, lbl, sub, ui.tab == tab, icon) {
-            ui.tab = tab;
+    let mut ny = by + 62.0;
+    for (g_lbl, items) in &groups {
+        c.draw_section_header(bx + 2.0, ny, bw - 4.0, g_lbl);
+        ny += 17.0;
+        for &(tab, lbl, sub, icon) in *items {
+            if c.md_nav_item(bx, ny, bw, 34.0, lbl, sub, ui.tab == tab, icon) {
+                ui.tab = tab;
+            }
+            ny += 36.0;
         }
+        ny += 5.0;
     }
 
     // Bottom Rail Hide Button
-    if c.md_button(bx, my + mh - 48.0, bw, 34.0, "Hide Menu  [F2]", false, FontStyle::Label) {
+    if c.md_button(bx, my + mh - 46.0, bw, 32.0, "Hide Menu  [F2]", false, FontStyle::Label) {
         ui.menu_open = false;
         ui.search_focused = false;
         return;
     }
 
     // ------------------------------------------------------------------
-    // 2. MIDDLE PLAYER DRAWER
+    // 2. MIDDLE PLAYER DRAWER (Only visible on Player tabs!)
     // ------------------------------------------------------------------
-    let dx = mx + rail_w + 12.0;
+    let dx = mx + rail_w + 14.0;
     let dy = my + 12.0;
     let dh = mh - 24.0;
-    c.md_card(dx, dy, drawer_w, dh);
+    if show_drawer {
+        c.md_card(dx, dy, drawer_w, dh);
+    }
 
     let my_teams = get_my_teams();
     let my_teams_info = get_my_teams_info();
@@ -313,6 +346,8 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
     }
 
     let profile_mode = prof_p > 0x10000 && !ui.profile_show_all;
+    let sb_y = dy + 69.0;
+    if show_drawer {
     if profile_mode {
         c.rounded_rect(dx + 10.0, dy + 10.0, 128.0, 26.0, 13.0, theme::TERTIARY_CONTAINER);
         c.text_centered(
@@ -390,7 +425,6 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
 
     // Material Search Pill
     let sb_x = dx + 10.0;
-    let sb_y = dy + 69.0;
     let sb_w = drawer_w - 20.0;
     let sb_h = 34.0;
     let sb_hov = c.hovered(sb_x, sb_y, sb_w, sb_h);
@@ -444,6 +478,7 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
             theme::TEXT_SECONDARY,
         );
     }
+    } // end show_drawer (header + search)
 
     // Collect & filter players
     let q = ui.search.to_lowercase();
@@ -476,6 +511,19 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
         ui.selected_player = last_p;
     }
 
+    let work_scroll = if !show_drawer && c.hovered(wx, my, ww, mh) {
+        scroll
+    } else {
+        0
+    };
+    let drawer_scroll = if show_drawer && !c.hovered(wx, my, ww, mh) {
+        scroll
+    } else if show_drawer {
+        scroll
+    } else {
+        0
+    };
+    if show_drawer {
     // Column Header
     let hdr_y = sb_y + 40.0;
     c.text(dx + 14.0, hdr_y, FontStyle::Caption, &format!("PLAYER ({})", list.len()), theme::TEXT_MUTED);
@@ -487,17 +535,6 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
     let avail_h = (dy + dh - footer_reserve - list_y).max(80.0);
     let row_pitch = 38.0;
     let max_rows = (avail_h / row_pitch).floor().max(1.0) as usize;
-
-    let work_scroll = if (ui.tab == Tab::ScoutInvest || ui.tab == Tab::Training || ui.tab == Tab::Logger) && c.hovered(wx, my, ww, mh) {
-        scroll
-    } else {
-        0
-    };
-    let drawer_scroll = if (ui.tab == Tab::ScoutInvest || ui.tab == Tab::Training || ui.tab == Tab::Logger) && c.hovered(wx, my, ww, mh) {
-        0
-    } else {
-        scroll
-    };
     if drawer_scroll > 0 && ui.list_scroll > 0 {
         ui.list_scroll = ui.list_scroll.saturating_sub(drawer_scroll as usize);
     } else if drawer_scroll < 0 && ui.list_scroll + max_rows < list.len() {
@@ -677,6 +714,7 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
             }
         }
     }
+    } // end show_drawer (list + footer)
 
     // ------------------------------------------------------------------
     // 3. TOP APP BAR & WORKSPACE CONTAINER
@@ -824,6 +862,7 @@ pub unsafe fn draw_mod_overlay(win_w: f32, win_h: f32) {
         Tab::Training => draw_tab_training(&c, &mut ui, &my_teams_info, wx, body_y, ww, body_h, work_scroll),
         Tab::ClubRules => draw_tab_club_rules(&c, &mut ui, &my_teams_info, wx, body_y, ww, body_h),
         Tab::MatchPitch => draw_tab_match_pitch(&c, &mut ui, wx, body_y, ww, body_h, match_ptr, cond_ptr),
+        Tab::AiSim => draw_tab_ai_sim(&c, &mut ui, wx, body_y, ww, body_h),
         Tab::BulkAll => draw_tab_bulk_all(&c, &mut ui, wx, body_y, ww, body_h, total_seen),
         Tab::Logger => draw_tab_logger(&c, &mut ui, wx, body_y, ww, body_h, work_scroll),
         Tab::StatsForm | Tab::AgeRoles | Tab::MatchOdds => {
@@ -886,21 +925,39 @@ unsafe fn draw_player_hero(c: &GlCanvas, ui: &mut UiState, sel_ptr: usize, x: f3
         c.text(cx, cy + 2.0, FontStyle::Caption, "Standard rules active", theme::TEXT_MUTED);
     }
 
-    // Right preset action pills
+    // Right preset action pills (with Save Snapshot & Restore Undo!)
     let px_end = x + w - 12.0;
     if c.md_pill(px_end - 88.0, y + 16.0, 88.0, 28.0, "1600% GOD", false, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER) {
+        if !player::has_player_snapshot(sel_ptr) {
+            player::save_player_snapshot(sel_ptr);
+        }
         player::apply_god_mode_all_stats(sel_ptr, 1600);
-        ui.status_msg = format!("Applied 1600% GOD MODE to {}!", pname);
+        ui.status_msg = format!("Applied 1600% GOD MODE to {}! (Snapshot saved)", pname);
     }
-    if c.md_pill(px_end - 178.0, y + 16.0, 84.0, 28.0, "100% FORM", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) {
+    if c.md_pill(px_end - 176.0, y + 16.0, 82.0, 28.0, "100% FORM", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) {
         player::set_form_pct(sel_ptr, player::OFF_BAT_FORM, 100);
         player::set_form_pct(sel_ptr, player::OFF_BOWL_FORM, 100);
-        ui.status_msg = format!("Set 100% batting & bowling form for {}", pname);
+        ui.status_msg = format!("Locked 100% batting & bowling form for {}", pname);
     }
-    if c.md_pill(px_end - 266.0, y + 16.0, 82.0, 28.0, "50% RESET", false, theme::SURFACE_HIGH, theme::TEXT_PRIMARY) {
-        player::set_form_pct(sel_ptr, player::OFF_BAT_FORM, 50);
-        player::set_form_pct(sel_ptr, player::OFF_BOWL_FORM, 50);
-        ui.status_msg = format!("Reset form to 50% for {}", pname);
+    let has_snap = player::has_player_snapshot(sel_ptr);
+    if c.md_pill(
+        px_end - 264.0,
+        y + 16.0,
+        82.0,
+        28.0,
+        if has_snap { "Restore" } else { "Snapshot" },
+        has_snap,
+        if has_snap { theme::TERTIARY_CONTAINER } else { theme::SURFACE_HIGH },
+        if has_snap { theme::ON_TERTIARY_CONTAINER } else { theme::TEXT_PRIMARY },
+    ) {
+        if has_snap {
+            if player::restore_player_snapshot(sel_ptr) {
+                ui.status_msg = format!("Restored {} to saved snapshot!", pname);
+            }
+        } else {
+            player::save_player_snapshot(sel_ptr);
+            ui.status_msg = format!("Saved snapshot of {} — click Restore anytime to undo!", pname);
+        }
     }
 
     (pname, bat_out_pct, bowl_wkt_pct)
@@ -985,20 +1042,32 @@ unsafe fn draw_player_tabs(c: &GlCanvas, ui: &mut UiState, wx: f32, body_y: f32,
     if ui.tab == Tab::StatsForm {
         let mut ry = body_y + 84.0;
         let step = 38.0;
+        let show_radar = iw >= 660.0;
+        let sw_rows = if show_radar { iw - 236.0 } else { iw };
+        let bat_f = player::get_form_pct(sel_ptr, player::OFF_BAT_FORM);
+        let bowl_f = player::get_form_pct(sel_ptr, player::OFF_BOWL_FORM);
+        let bat_ab = player::get_stat_pct(sel_ptr, player::OFF_BAT_ABILITY);
+        let bowl_ab = player::get_stat_pct(sel_ptr, player::OFF_BOWL_ABILITY);
+        let field = player::get_stat_pct(sel_ptr, player::OFF_FIELDING);
+        let catch = player::get_stat_pct(sel_ptr, player::OFF_CATCHING);
+        let fit = player::get_scaled_bitfield_pct(sel_ptr, player::OFF_FITNESS_BITS, 11, 0x7FF);
         let rows: [(&str, i32, bool); 10] = [
-            ("Bat Form", player::get_form_pct(sel_ptr, player::OFF_BAT_FORM), true),
-            ("Bowl Form", player::get_form_pct(sel_ptr, player::OFF_BOWL_FORM), true),
-            ("Bat Ability", player::get_stat_pct(sel_ptr, player::OFF_BAT_ABILITY), false),
-            ("Bowl Ability", player::get_stat_pct(sel_ptr, player::OFF_BOWL_ABILITY), false),
+            ("Bat Form", bat_f, true),
+            ("Bowl Form", bowl_f, true),
+            ("Bat Ability", bat_ab, false),
+            ("Bowl Ability", bowl_ab, false),
             ("Bat Aggr FC", player::get_stat_pct(sel_ptr, player::OFF_BAT_AGGR_FC), false),
             ("Bat Aggr OD", player::get_stat_pct(sel_ptr, player::OFF_BAT_AGGR_OD), false),
             ("Bowl Aggr FC", player::get_stat_pct(sel_ptr, player::OFF_BOWL_AGGR_FC), false),
             ("Bowl Aggr OD", player::get_stat_pct(sel_ptr, player::OFF_BOWL_AGGR_OD), false),
-            ("Fielding", player::get_stat_pct(sel_ptr, player::OFF_FIELDING), false),
-            ("Catching", player::get_stat_pct(sel_ptr, player::OFF_CATCHING), false),
+            ("Fielding", field, false),
+            ("Catching", catch, false),
         ];
         for (i, &(label, cur, is_form)) in rows.iter().enumerate() {
-            if let Some(v) = draw_stepper_row(c, ix, ry, iw, label, cur, 2000, "%", true) {
+            if let Some(v) = draw_stepper_row(c, ix, ry, sw_rows, label, cur, 2000, "%", true) {
+                if !player::has_player_snapshot(sel_ptr) {
+                    player::save_player_snapshot(sel_ptr);
+                }
                 match i {
                     0 => player::set_form_pct(sel_ptr, player::OFF_BAT_FORM, v),
                     1 => player::set_form_pct(sel_ptr, player::OFF_BOWL_FORM, v),
@@ -1012,9 +1081,43 @@ unsafe fn draw_player_tabs(c: &GlCanvas, ui: &mut UiState, wx: f32, body_y: f32,
                     _ => player::set_stat_pct(sel_ptr, player::OFF_CATCHING, v, 2000),
                 }
                 let kind = if is_form { "form" } else { "stat" };
-                ui.status_msg = format!("Set {} {} ({}) -> {}%", pname, label, kind, v);
+                ui.status_msg = format!("Set {} {} ({}) → {}%", pname, label, kind, v);
             }
             ry += step;
+        }
+        if show_radar {
+            let rx = ix + sw_rows + 14.0;
+            let ry_card = body_y + 84.0;
+            let rw = 222.0;
+            let rh = 286.0;
+            c.rounded_rect(rx, ry_card, rw, rh, 12.0, theme::SURFACE_CARD);
+            c.rounded_outline(rx, ry_card, rw, rh, 12.0, 1.0, theme::OUTLINE_SUBTLE);
+            c.text(rx + 14.0, ry_card + 12.0, FontStyle::Subtitle, "Skill Benchmark", theme::TEXT_PRIMARY);
+            c.text(rx + 14.0, ry_card + 31.0, FontStyle::Caption, "Current vs 100% Max", theme::TEXT_MUTED);
+            let cur_norm = [
+                (bat_ab.clamp(0, 100) as f32) / 100.0,
+                (bowl_ab.clamp(0, 100) as f32) / 100.0,
+                (field.clamp(0, 100) as f32) / 100.0,
+                (catch.clamp(0, 100) as f32) / 100.0,
+                (bat_f.max(bowl_f).clamp(0, 100) as f32) / 100.0,
+                (fit.clamp(0, 100) as f32) / 100.0,
+            ];
+            let max_norm = [1.0f32; 6];
+            c.draw_radar_hex(
+                rx + rw * 0.5,
+                ry_card + 160.0,
+                72.0,
+                &["BAT", "BWL", "FLD", "CTH", "FRM", "FIT"],
+                &cur_norm,
+                &max_norm,
+                theme::PRIMARY,
+                theme::SECONDARY,
+            );
+            c.text_centered(
+                rx + 10.0, ry_card + 258.0, rw - 20.0, 20.0, FontStyle::Caption,
+                &format!("Fit {}%  •  Bat {}%  •  Bwl {}%", fit, bat_f, bowl_f),
+                theme::TEXT_SECONDARY,
+            );
         }
         return;
     }
@@ -1510,9 +1613,21 @@ unsafe fn draw_tab_match_pitch(
     let ix = wx + 14.0;
     let iw = ww - 28.0;
 
-    let sw_w = (iw - 12.0) * 0.5;
+    // Live Match Quick-HUD Strip
+    let (n_no, n_wkt) = player::with_registry(|reg| {
+        let no = reg.persistent_bat_out.values().filter(|&&v| v == 0).count();
+        let wk = reg.persistent_bowl_wkt.len();
+        (no, wk)
+    });
+    let hud_w = (iw - 24.0) / 3.0;
     let sun_on = MOD_FORCE_SUNNY.load(Ordering::Relaxed);
-    if c.md_switch(ix, body_y + 10.0, sw_w, 48.0, sun_on, "Force Sunny Weather", "Locks 15 slots to Very Sunny") {
+    c.draw_kpi_card(ix, body_y + 10.0, hud_w, 56.0, "NEVER OUT ACTIVE", &format!("{}", n_no), theme::SECONDARY);
+    c.draw_kpi_card(ix + hud_w + 12.0, body_y + 10.0, hud_w, 56.0, "BOWL WKT % MODS", &format!("{}", n_wkt), theme::TERTIARY);
+    c.draw_kpi_card(ix + (hud_w + 12.0) * 2.0, body_y + 10.0, hud_w, 56.0, "WEATHER LOCK", if sun_on { "SUNNY" } else { "AUTO" }, theme::PRIMARY);
+
+    let sw_w = (iw - 12.0) * 0.5;
+    let y1 = body_y + 76.0;
+    if c.md_switch(ix, y1, sw_w, 46.0, sun_on, "Force Sunny Weather", "Locks 15 slots to Very Sunny") {
         let next = !sun_on;
         MOD_FORCE_SUNNY.store(next, Ordering::Relaxed);
         if next && cond_ptr != 0 {
@@ -1521,19 +1636,19 @@ unsafe fn draw_tab_match_pitch(
         ui.status_msg = format!("Force Sunny -> {}", if next { "ON" } else { "OFF" });
     }
     let toss_on = MOD_ALWAYS_WIN_TOSS.load(Ordering::Relaxed);
-    if c.md_switch(ix + sw_w + 12.0, body_y + 10.0, sw_w, 48.0, toss_on, "Always Win Coin Toss", "Forces you to win every toss") {
+    if c.md_switch(ix + sw_w + 12.0, y1, sw_w, 46.0, toss_on, "Always Win Coin Toss", "Forces you to win every toss") {
         MOD_ALWAYS_WIN_TOSS.store(!toss_on, Ordering::Relaxed);
         ui.status_msg = format!("Always Win Coin Toss -> {}", if !toss_on { "ON" } else { "OFF" });
     }
 
     let no_ex_on = MOD_NO_EXTRAS_MY_BOWL.load(Ordering::Relaxed);
-    if c.md_switch(ix, body_y + 64.0, iw, 46.0, no_ex_on, "No Wides / No-Balls (When My Team Bowls)", "Clears wide/no-ball extras & free hits on your deliveries") {
+    if c.md_switch(ix, y1 + 54.0, iw, 44.0, no_ex_on, "No Wides / No-Balls (When My Team Bowls)", "Clears wide/no-ball extras & free hits on your deliveries") {
         MOD_NO_EXTRAS_MY_BOWL.store(!no_ex_on, Ordering::Relaxed);
         ui.status_msg = format!("No Wides/NB on My Bowling -> {}", if !no_ex_on { "ON" } else { "OFF" });
     }
 
     // Live Match Ball Scoring Mode Card
-    let sm_y = body_y + 116.0;
+    let sm_y = y1 + 106.0;
     c.rounded_rect(ix, sm_y, iw, 74.0, 12.0, theme::SURFACE_CONTAINER);
     c.rounded_outline(ix, sm_y, iw, 74.0, 12.0, 1.0, theme::OUTLINE_SUBTLE);
     let mode = MOD_SCORING_MODE.load(Ordering::Relaxed);
@@ -1656,25 +1771,21 @@ unsafe fn draw_tab_bulk_all(c: &GlCanvas, ui: &mut UiState, wx: f32, body_y: f32
     c.text(ix, body_y + 32.0, FontStyle::Caption, "Applies immediately across all your managed squad(s) plus any extra players loaded in the drawer.", theme::TEXT_SECONDARY);
 
     let cards: [(&str, &str, [u8; 4]); 10] = [
-        ("God Mode 1600% (All Stats)", "Max out all 10 batting, bowling & fielding ratings", theme::TERTIARY),
-        ("Superstar 200% (All Stats)", "Balanced elite 200% boost across all ratings", theme::PRIMARY),
         ("100% Fitness (Locked)", "Restore & lock 100% match fitness on every player", theme::PRIMARY),
-        ("Max Form 100% (Locked)", "Lock batting and bowling form at 100% (no decay)", theme::SECONDARY),
-        ("Heal Injuries & Clear Bans", "Clear injury/ban flags, days out & restore 100% fitness", theme::PRIMARY),
-        ("Full Match Ready (Fit+Form+Heal)", "Heal all injuries + lock 100% Fitness & 100% Form", theme::TERTIARY),
-        ("Unretire All Formats", "Clear retirement flags across Test, ODI, T20 & Dom", theme::SECONDARY),
-        ("3 Years Younger", "Shift player DOBs younger by 3.0 years", theme::TERTIARY),
-        ("Reset Form 50%", "Restore baseline 50% decayable batting & bowling form", theme::TEXT_SECONDARY),
-        ("Clear All Out & Wkt Odds", "Reset saved Bat Out % and Bowl Wkt % overrides", theme::ERROR),
+        ("Max Form 100% (Locked)", "Lock batting & bowling form at 100% (no decay)", theme::PRIMARY),
+        ("Heal Injuries & Bans", "Clear injury/ban flags, days out & restore fitness", theme::PRIMARY),
+        ("Full Match Ready", "Heal all injuries + lock 100% Fit & 100% Form", theme::PRIMARY),
+        ("All-Star Squad (90%)", "Balanced elite 90% Bat/Bowl/Field across squad", theme::SECONDARY),
+        ("Superstar 200% (All)", "Strong 200% boost across all ratings & form", theme::SECONDARY),
+        ("God Mode 1600% (All)", "Max out all 10 batting, bowling & fielding stats", theme::TERTIARY),
+        ("Unretire All Formats", "Clear retirement flags across Test/ODI/T20/Dom", theme::SECONDARY),
+        ("Reset Form 50%", "Restore baseline 50% decayable batting & bowling", theme::TEXT_SECONDARY),
+        ("Clear Out & Wkt Odds", "Reset saved Bat Out % & Bowl Wkt % overrides", theme::ERROR),
     ];
 
     let cw = (iw - 14.0) * 0.5;
-    let ch = 72.0;
-    for (idx, &(title, desc, dot_col)) in cards.iter().enumerate() {
-        let col = (idx % 2) as f32;
-        let row = (idx / 2) as f32;
-        let x = ix + col * (cw + 14.0);
-        let y = body_y + 58.0 + row * (ch + 10.0);
+    let ch = 64.0;
+    let draw_card = |idx: usize, x: f32, y: f32, title: &str, desc: &str, dot_col: [u8; 4]| -> bool {
         let hov = c.hovered(x, y, cw, ch);
         let bg = if hov && ui.mouse_down {
             theme::SURFACE_PRESSED
@@ -1683,68 +1794,105 @@ unsafe fn draw_tab_bulk_all(c: &GlCanvas, ui: &mut UiState, wx: f32, body_y: f32
         } else {
             theme::SURFACE_CONTAINER
         };
-        c.rounded_rect(x, y, cw, ch, 12.0, bg);
-        c.rounded_outline(x, y, cw, ch, 12.0, 1.0, if hov { dot_col } else { theme::OUTLINE_SUBTLE });
-        c.circle(x + 20.0, y + 22.0, 5.5, dot_col);
-        c.text(x + 34.0, y + 12.0, FontStyle::Subtitle, title, theme::TEXT_PRIMARY);
-        let d_clipped = c.ellipsize(FontStyle::Caption, desc, cw - 28.0);
-        c.text(x + 14.0, y + 40.0, FontStyle::Caption, &d_clipped, theme::TEXT_SECONDARY);
+        c.rounded_rect(x, y, cw, ch, 10.0, bg);
+        c.rounded_outline(x, y, cw, ch, 10.0, 1.0, if hov { dot_col } else { theme::OUTLINE_SUBTLE });
+        c.rounded_rect(x + 12.0, y + 14.0, 3.5, ch - 28.0, 1.75, dot_col);
+        c.text(x + 24.0, y + 10.0, FontStyle::Subtitle, title, theme::TEXT_PRIMARY);
+        let d_clipped = c.ellipsize(FontStyle::Caption, desc, cw - 36.0);
+        c.text(x + 24.0, y + 34.0, FontStyle::Caption, &d_clipped, theme::TEXT_SECONDARY);
+        let _ = idx;
+        hov && ui.mouse_clicked
+    };
 
-        if hov && ui.mouse_clicked {
-            if all_ptrs.is_empty() {
-                ui.status_msg = "No squad players found yet — load a career save first!".into();
-            } else {
-                match idx {
-                    0 => {
-                        for p in &all_ptrs { player::apply_god_mode_all_stats(*p, 1600); }
-                        ui.status_msg = format!("Applied 1600% GOD MODE to {} players!", all_ptrs.len());
+    let mut sy = body_y + 60.0;
+    let mut fired: Option<usize> = None;
+
+    c.draw_section_header(ix, sy, iw, "MATCH READINESS");
+    sy += 20.0;
+    for idx in 0..4 {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        if draw_card(idx, ix + col * (cw + 14.0), sy + row * (ch + 10.0), cards[idx].0, cards[idx].1, cards[idx].2) {
+            fired = Some(idx);
+        }
+    }
+    sy += 2.0 * (ch + 10.0) + 12.0;
+
+    c.draw_section_header(ix, sy, iw, "POWER & CAREER PRESETS");
+    sy += 20.0;
+    for i in 0..4 {
+        let idx = 4 + i;
+        let col = (i % 2) as f32;
+        let row = (i / 2) as f32;
+        if draw_card(idx, ix + col * (cw + 14.0), sy + row * (ch + 10.0), cards[idx].0, cards[idx].1, cards[idx].2) {
+            fired = Some(idx);
+        }
+    }
+    sy += 2.0 * (ch + 10.0) + 12.0;
+
+    c.draw_section_header(ix, sy, iw, "RESET & CLEANUP");
+    sy += 20.0;
+    for i in 0..2 {
+        let idx = 8 + i;
+        if draw_card(idx, ix + (i as f32) * (cw + 14.0), sy, cards[idx].0, cards[idx].1, cards[idx].2) {
+            fired = Some(idx);
+        }
+    }
+
+    if let Some(idx) = fired {
+        if all_ptrs.is_empty() {
+            ui.status_msg = "No squad players found yet — load a career save first!".into();
+        } else {
+            match idx {
+                0 => {
+                    for p in &all_ptrs { player::set_fitness_pct(*p, 100); }
+                    ui.status_msg = format!("Locked 100% fitness on {} players!", all_ptrs.len());
+                }
+                1 => {
+                    for p in &all_ptrs {
+                        player::set_form_pct(*p, player::OFF_BAT_FORM, 100);
+                        player::set_form_pct(*p, player::OFF_BOWL_FORM, 100);
                     }
-                    1 => {
-                        for p in &all_ptrs { player::apply_god_mode_all_stats(*p, 200); }
-                        ui.status_msg = format!("Applied 200% Superstar to {} players!", all_ptrs.len());
+                    ui.status_msg = format!("Locked 100% Bat & Bowl form on {} players!", all_ptrs.len());
+                }
+                2 => {
+                    for p in &all_ptrs { player::heal_player(*p); }
+                    ui.status_msg = format!("Healed injuries, cleared bans & set 100% fitness on {} players!", all_ptrs.len());
+                }
+                3 => {
+                    for p in &all_ptrs {
+                        player::heal_player(*p);
+                        player::set_form_pct(*p, player::OFF_BAT_FORM, 100);
+                        player::set_form_pct(*p, player::OFF_BOWL_FORM, 100);
                     }
-                    2 => {
-                        for p in &all_ptrs { player::set_fitness_pct(*p, 100); }
-                        ui.status_msg = format!("Locked 100% fitness on {} players!", all_ptrs.len());
+                    ui.status_msg = format!("Full Match Ready (100% Fit/Form + Healed) on {} players!", all_ptrs.len());
+                }
+                4 => {
+                    for p in &all_ptrs { player::apply_team_preset_pct(*p, 90); }
+                    ui.status_msg = format!("Set All-Star 90% skill preset on {} players!", all_ptrs.len());
+                }
+                5 => {
+                    for p in &all_ptrs { player::apply_god_mode_all_stats(*p, 200); }
+                    ui.status_msg = format!("Applied 200% Superstar to {} players!", all_ptrs.len());
+                }
+                6 => {
+                    for p in &all_ptrs { player::apply_god_mode_all_stats(*p, 1600); }
+                    ui.status_msg = format!("Applied 1600% GOD MODE to {} players!", all_ptrs.len());
+                }
+                7 => {
+                    for p in &all_ptrs { unretire_all_formats(*p); }
+                    ui.status_msg = format!("Unretired {} players across all formats!", all_ptrs.len());
+                }
+                8 => {
+                    for p in &all_ptrs {
+                        player::set_form_pct(*p, player::OFF_BAT_FORM, 50);
+                        player::set_form_pct(*p, player::OFF_BOWL_FORM, 50);
                     }
-                    3 => {
-                        for p in &all_ptrs {
-                            player::set_form_pct(*p, player::OFF_BAT_FORM, 100);
-                            player::set_form_pct(*p, player::OFF_BOWL_FORM, 100);
-                        }
-                        ui.status_msg = format!("Locked 100% Bat & Bowl form on {} players!", all_ptrs.len());
-                    }
-                    4 => {
-                        for p in &all_ptrs { player::heal_player(*p); }
-                        ui.status_msg = format!("Healed injuries, cleared bans & set 100% fitness on {} players!", all_ptrs.len());
-                    }
-                    5 => {
-                        for p in &all_ptrs {
-                            player::heal_player(*p);
-                            player::set_form_pct(*p, player::OFF_BAT_FORM, 100);
-                            player::set_form_pct(*p, player::OFF_BOWL_FORM, 100);
-                        }
-                        ui.status_msg = format!("Full Match Ready (100% Fit/Form + Healed) on {} players!", all_ptrs.len());
-                    }
-                    6 => {
-                        for p in &all_ptrs { unretire_all_formats(*p); }
-                        ui.status_msg = format!("Unretired {} players across all formats!", all_ptrs.len());
-                    }
-                    7 => {
-                        for p in &all_ptrs { player::shift_dob_years(*p, 3.0); }
-                        ui.status_msg = format!("Made {} players 3 years younger!", all_ptrs.len());
-                    }
-                    8 => {
-                        for p in &all_ptrs {
-                            player::set_form_pct(*p, player::OFF_BAT_FORM, 50);
-                            player::set_form_pct(*p, player::OFF_BOWL_FORM, 50);
-                        }
-                        ui.status_msg = format!("Reset form to 50% on {} players!", all_ptrs.len());
-                    }
-                    _ => {
-                        player::clear_all_match_mods();
-                        ui.status_msg = "Cleared all Never Out & Every Ball Wicket overrides!".into();
-                    }
+                    ui.status_msg = format!("Reset form to 50% on {} players!", all_ptrs.len());
+                }
+                _ => {
+                    player::clear_all_match_mods();
+                    ui.status_msg = "Cleared all Never Out & Every Ball Wicket overrides!".into();
                 }
             }
         }
@@ -1782,21 +1930,53 @@ unsafe fn draw_tab_scout_invest(
     };
     let mode_team_ptr = mode_team.map(|t| t.ptr).unwrap_or(ui.selected_team);
 
-    let screen_lists = get_screen_scout_lists();
-    let total_screen_players = screen_lists.first().map(|(_, v)| v.len()).unwrap_or(0);
+    let (screen_seq, screen_lists) = get_screen_scout_lists();
+    if screen_seq != ui.last_screen_seq {
+        ui.last_screen_seq = screen_seq;
+        ui.scout_tbl_idx = 0;
+        ui.scout_scroll = 0;
+        if ui.scout_src == 0 {
+            ui.scout_best_n = 0;
+            ui.scout_best_picks.clear();
+        }
+    }
+    let active_screen = if screen_lists.is_empty() {
+        None
+    } else {
+        Some(&screen_lists[ui.scout_tbl_idx % screen_lists.len()])
+    };
+    let total_screen_players = active_screen.map(|s| s.players.len()).unwrap_or(0);
     let mode_squad_ptrs = get_team_players_raw(mode_team_ptr);
 
+    let all_db_teams = if ui.scout_src == 3 {
+        get_all_db_teams(ipl_mode)
+    } else {
+        Vec::new()
+    };
+    let loaded_team_name = if ui.scout_src == 3 && !all_db_teams.is_empty() {
+        ui.scout_team_idx %= all_db_teams.len();
+        all_db_teams[ui.scout_team_idx].name.clone()
+    } else {
+        String::new()
+    };
+
     let raw_ptrs: Vec<usize> = match ui.scout_src {
-        0 => {
-            if screen_lists.is_empty() {
+        0 => match active_screen {
+            Some(s) => {
+                ui.scout_tbl_idx %= screen_lists.len();
+                s.players.clone()
+            }
+            None => Vec::new(),
+        },
+        1 => mode_squad_ptrs.clone(),
+        2 => get_domestic_db_prospects(ipl_mode, mode_team_ptr, 450),
+        _ => {
+            if all_db_teams.is_empty() {
                 Vec::new()
             } else {
-                ui.scout_tbl_idx %= screen_lists.len();
-                screen_lists[ui.scout_tbl_idx].1.clone()
+                get_team_players_raw(all_db_teams[ui.scout_team_idx].ptr)
             }
         }
-        1 => mode_squad_ptrs.clone(),
-        _ => get_domestic_db_prospects(ipl_mode, mode_team_ptr, 450),
     };
 
     // ------------------------------------------------------------------
@@ -1843,10 +2023,11 @@ unsafe fn draw_tab_scout_invest(
     }
     rx1 += 72.0;
 
-    let src_specs: [(u8, String, f32); 3] = [
-        (0, format!("On-Screen ({})", total_screen_players), 114.0),
-        (1, format!("My Squad ({})", mode_squad_ptrs.len()), 106.0),
-        (2, if ipl_mode { "IPL Pool".into() } else { "Nation Pool".into() }, 94.0),
+    let src_specs: [(u8, String, f32); 4] = [
+        (0, format!("On-Screen ({})", total_screen_players), 104.0),
+        (1, format!("My Squad ({})", mode_squad_ptrs.len()), 96.0),
+        (2, if ipl_mode { "IPL Pool".into() } else { "Nation Pool".into() }, 82.0),
+        (3, "Load Team".into(), 78.0),
     ];
     for (idx, lbl, bw) in &src_specs {
         if c.md_pill(
@@ -1865,10 +2046,86 @@ unsafe fn draw_tab_scout_invest(
         rx1 += bw + 6.0;
     }
 
-    // Evaluate & filter players
-    let reports = evaluate_scout_list(&raw_ptrs, ipl_mode, ui.intl_format, mode_team_ptr);
+    // Evaluate & filter players (excluding retired players for the active format)
+    let ipl_needs = if ipl_mode {
+        Some(crate::analyze_ipl_team_needs(mode_team_ptr))
+    } else {
+        None
+    };
+    let retain_view = ipl_mode && ui.scout_filter == 5;
+    let target_view = ipl_mode && ui.scout_filter == 6;
+
+    let is_auction_pool_screen = ui.scout_src == 0
+        && active_screen.map_or(false, |s| {
+            if s.tag == "dtClubInfoSquad" || s.tag == "dtTeamSelectionTeam" || s.tag == "dtTeamSelectionReserves" {
+                false
+            } else if s.tag == "dtTransferSquad" {
+                s.mode == 6 || s.mode == 9 || s.mode == 10 || (s.team_ptr > 0x10000 && s.team_ptr != mode_team_ptr)
+            } else {
+                s.team_ptr > 0x10000 && s.team_ptr != mode_team_ptr
+            }
+        });
+
+    // Smart source for Retain?: if user has a Contracts/On-Screen list containing any squad players, use those;
+    // otherwise automatically fall back to My Squad so Retain? always works immediately.
+    let eval_raw_ptrs: Vec<usize> = if retain_view {
+        let on_screen_mine: Vec<usize> = if let Some(ref needs) = ipl_needs {
+            raw_ptrs.iter().copied().filter(|p| needs.squad_ptrs.contains(p)).collect()
+        } else {
+            Vec::new()
+        };
+        if !on_screen_mine.is_empty() {
+            on_screen_mine
+        } else {
+            mode_squad_ptrs.clone()
+        }
+    } else if ipl_mode && is_auction_pool_screen {
+        // Strictly hide players already in your squad when scouting an IPL Auction / Pool screen!
+        if let Some(ref needs) = ipl_needs {
+            raw_ptrs.iter().copied().filter(|p| !needs.squad_ptrs.contains(p)).collect()
+        } else {
+            raw_ptrs.clone()
+        }
+    } else {
+        raw_ptrs.clone()
+    };
+
+    let reports: Vec<player::ScoutReport> = evaluate_scout_list(&eval_raw_ptrs, ipl_mode, ui.intl_format, mode_team_ptr)
+        .into_iter()
+        .filter(|r| !player::is_retired_for_format(r.ptr, ipl_mode, ui.intl_format))
+        .collect();
+
+    let advice_map: std::collections::HashMap<usize, crate::IplAdvice> = if let Some(ref needs) = ipl_needs {
+        let advs = crate::build_ipl_advice_list(&reports, needs, retain_view);
+        advs.into_iter().map(|a| (a.report.ptr, a)).collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let (retain_cnt, rtm_cnt, letgo_cnt, mustbuy_cnt) = if ipl_mode {
+        let mut rc = 0usize;
+        let mut mc = 0usize;
+        let mut lc = 0usize;
+        let mut mb = 0usize;
+        for a in advice_map.values() {
+            match a.action {
+                "RETAIN" => rc += 1,
+                "RTM / BID" => mc += 1,
+                "LET GO" => lc += 1,
+                "MUST BUY" => mb += 1,
+                _ => {}
+            }
+        }
+        (rc, mc, lc, mb)
+    } else {
+        (0, 0, 0, 0)
+    };
+
     let filtered: Vec<player::ScoutReport> = if ui.scout_best_n != 0 && !ui.scout_best_picks.is_empty() {
-        let mut sel = evaluate_scout_list(&ui.scout_best_picks, ipl_mode, ui.intl_format, mode_team_ptr);
+        let mut sel: Vec<player::ScoutReport> = evaluate_scout_list(&ui.scout_best_picks, ipl_mode, ui.intl_format, mode_team_ptr)
+            .into_iter()
+            .filter(|r| !player::is_retired_for_format(r.ptr, ipl_mode, ui.intl_format))
+            .collect();
         sel.sort_by(|a, b| b.cur_ovr.cmp(&a.cur_ovr).then_with(|| b.invest_score.cmp(&a.invest_score)));
         sel
     } else {
@@ -1891,15 +2148,60 @@ unsafe fn draw_tab_scout_invest(
                         r.age <= 23 || r.is_keeper
                     }
                 }
+                5 => ipl_mode, // Retain? already narrowed to your players above
+                6 => {
+                    if let Some(ref needs) = ipl_needs {
+                        !needs.squad_ptrs.contains(&r.ptr)
+                    } else {
+                        true
+                    }
+                }
                 _ => true,
             })
             .collect();
 
-        match ui.scout_sort {
-            1 => f.sort_by(|a, b| b.peak_ovr.cmp(&a.peak_ovr).then_with(|| b.invest_score.cmp(&a.invest_score))),
-            2 => f.sort_by(|a, b| b.cur_ovr.cmp(&a.cur_ovr).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
-            3 => f.sort_by(|a, b| a.age.cmp(&b.age).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
-            _ => f.sort_by(|a, b| b.invest_score.cmp(&a.invest_score).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
+        if ui.scout_sort == 0 {
+            // Preserve exact row-by-row order as shown by the game screen!
+        } else if retain_view {
+            let r_rank = |p: usize| -> u8 {
+                match advice_map.get(&p).map(|a| a.action).unwrap_or("") {
+                    "RETAIN" => 0,
+                    "RTM / BID" => 1,
+                    "LET GO" => 2,
+                    _ => 3,
+                }
+            };
+            f.sort_by(|a, b| {
+                r_rank(a.ptr)
+                    .cmp(&r_rank(b.ptr))
+                    .then_with(|| b.cur_ovr.cmp(&a.cur_ovr))
+                    .then_with(|| b.peak_ovr.cmp(&a.peak_ovr))
+            });
+        } else if target_view {
+            let t_score = |p: usize| -> i32 {
+                advice_map.get(&p).map(|a| a.fit_score).unwrap_or(0)
+            };
+            let t_rank = |p: usize| -> u8 {
+                match advice_map.get(&p).map(|a| a.action).unwrap_or("") {
+                    "MUST BUY" => 0,
+                    "TARGET" => 1,
+                    "VALUE" => 2,
+                    _ => 3,
+                }
+            };
+            f.sort_by(|a, b| {
+                t_rank(a.ptr)
+                    .cmp(&t_rank(b.ptr))
+                    .then_with(|| t_score(b.ptr).cmp(&t_score(a.ptr)))
+                    .then_with(|| b.peak_ovr.cmp(&a.peak_ovr))
+            });
+        } else {
+            match ui.scout_sort {
+                2 => f.sort_by(|a, b| b.peak_ovr.cmp(&a.peak_ovr).then_with(|| b.invest_score.cmp(&a.invest_score))),
+                3 => f.sort_by(|a, b| b.cur_ovr.cmp(&a.cur_ovr).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
+                4 => f.sort_by(|a, b| a.age.cmp(&b.age).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
+                _ => f.sort_by(|a, b| b.invest_score.cmp(&a.invest_score).then_with(|| b.peak_ovr.cmp(&a.peak_ovr))),
+            }
         }
         f
     };
@@ -1932,13 +2234,24 @@ unsafe fn draw_tab_scout_invest(
     // Row 2: Simple Filters + 1 Quick Rule/Format Pill + Sort
     // ------------------------------------------------------------------
     let ry = py + 40.0;
-    let filters: [(u8, &str, f32); 5] = [
-        (0, "All", 46.0),
-        (1, "Best Picks", 82.0),
-        (2, "Batsmen", 74.0),
-        (3, "Bowlers & AR", 98.0),
-        (4, if ipl_mode { "Local IND" } else { "U-23 & WK" }, 82.0),
-    ];
+    let filters: Vec<(u8, &str, f32)> = if ipl_mode {
+        vec![
+            (0, "All", 42.0),
+            (5, "Retain?", 68.0),
+            (6, "Targets", 68.0),
+            (2, "Batsmen", 70.0),
+            (3, "Bowlers/AR", 86.0),
+            (4, "Local IND", 76.0),
+        ]
+    } else {
+        vec![
+            (0, "All", 46.0),
+            (1, "Best Picks", 82.0),
+            (2, "Batsmen", 74.0),
+            (3, "Bowlers & AR", 98.0),
+            (4, "U-23 & WK", 82.0),
+        ]
+    };
     let mut fx = px;
     for &(fid, flbl, fw) in &filters {
         if c.md_pill(
@@ -1948,8 +2261,20 @@ unsafe fn draw_tab_scout_invest(
             28.0,
             flbl,
             ui.scout_best_n == 0 && ui.scout_filter == fid,
-            if ipl_mode { theme::TERTIARY_CONTAINER } else { theme::SECONDARY_CONTAINER },
-            if ipl_mode { theme::ON_TERTIARY_CONTAINER } else { theme::ON_SECONDARY_CONTAINER },
+            if fid == 5 || fid == 6 {
+                theme::PRIMARY
+            } else if ipl_mode {
+                theme::TERTIARY_CONTAINER
+            } else {
+                theme::SECONDARY_CONTAINER
+            },
+            if fid == 5 || fid == 6 {
+                theme::ON_PRIMARY
+            } else if ipl_mode {
+                theme::ON_TERTIARY_CONTAINER
+            } else {
+                theme::ON_SECONDARY_CONTAINER
+            },
         ) {
             ui.scout_best_n = 0;
             ui.scout_best_picks.clear();
@@ -1959,24 +2284,35 @@ unsafe fn draw_tab_scout_invest(
         fx += fw + 6.0;
     }
 
+    // On-Screen table switcher pill when multiple lists are captured (e.g. Contracts + Auction + Reserves)
+    if ui.scout_src == 0 && screen_lists.len() > 1 {
+        let tbl_lbl = c.ellipsize(FontStyle::Caption, &format!("List: {}", screen_lists[ui.scout_tbl_idx].label), 120.0);
+        if c.md_pill(fx, ry, 134.0, 28.0, &tbl_lbl, false, theme::SURFACE_HIGH, theme::SECONDARY) {
+            ui.scout_tbl_idx = (ui.scout_tbl_idx + 1) % screen_lists.len();
+            ui.scout_scroll = 0;
+        }
+        fx += 140.0;
+    }
+
     let sort_lbl = match ui.scout_sort {
-        1 => "Sort: Peak",
-        2 => "Sort: Ready Now",
-        3 => "Sort: Youngest",
-        _ => "Sort: Best",
+        1 => "Sort: Best",
+        2 => "Sort: Peak",
+        3 => "Sort: Ready Now",
+        4 => "Sort: Youngest",
+        _ => "Sort: Game Order",
     };
-    let sort_w = 108.0;
+    let sort_w = 118.0;
     if c.md_pill(
         px + pw - sort_w,
         ry,
         sort_w,
         28.0,
         sort_lbl,
-        false,
+        ui.scout_sort == 0,
         theme::SURFACE_HIGH,
         theme::TEXT_PRIMARY,
     ) {
-        ui.scout_sort = (ui.scout_sort + 1) % 4;
+        ui.scout_sort = (ui.scout_sort + 1) % 5;
         ui.scout_scroll = 0;
     }
 
@@ -2040,11 +2376,12 @@ unsafe fn draw_tab_scout_invest(
             theme::ON_PRIMARY,
         ) {
             let (picked, summary) = pick_best_balanced_squad(
-                &raw_ptrs,
+                &eval_raw_ptrs,
                 n,
                 ipl_mode,
                 ui.intl_format,
                 mode_team_ptr,
+                ui.scout_src != 0,
             );
             let ptrs_picked: Vec<usize> = picked.iter().map(|r| r.ptr).collect();
             let loaded = load_custom_players_to_drawer(&ptrs_picked);
@@ -2068,9 +2405,72 @@ unsafe fn draw_tab_scout_invest(
             ui.scout_scroll = 0;
         }
         bx_sq += 84.0;
-        let rem_w = (px + pw - bx_sq).max(80.0);
+        if !ui.scout_best_picks.is_empty() && mode_team_ptr > 0x10000 {
+            if c.md_pill(bx_sq, r3y, 114.0, 26.0, "Pickup to Team", true, theme::SECONDARY, theme::ON_PRIMARY) {
+                let added = crate::pickup_players_to_team(mode_team_ptr, &ui.scout_best_picks);
+                let _ = load_team_squad_players(mode_team_ptr);
+                let tname = my_teams_info
+                    .iter()
+                    .find(|t| t.ptr == mode_team_ptr)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("team");
+                ui.status_msg = format!(
+                    "Picked up +{} new players into {} ({} total in Best {})",
+                    added,
+                    tname,
+                    ui.scout_best_picks.len(),
+                    ui.scout_best_n
+                );
+            }
+            bx_sq += 122.0;
+        }
+        let rem_w = (px + pw - bx_sq).max(60.0);
         let sum_clip = c.ellipsize(FontStyle::Caption, &ui.scout_best_summary, rem_w);
         c.text(bx_sq, r3y + 6.0, FontStyle::Caption, &sum_clip, theme::SECONDARY);
+    } else if ui.scout_src == 3 && !all_db_teams.is_empty() {
+        if c.md_pill(bx_sq, r3y, 38.0, 26.0, "<", false, theme::SURFACE_HIGH, theme::TEXT_PRIMARY) {
+            ui.scout_team_idx = (ui.scout_team_idx + all_db_teams.len() - 1) % all_db_teams.len();
+            ui.scout_scroll = 0;
+        }
+        let tlbl = c.ellipsize(FontStyle::Caption, &format!("{} ({} players)", loaded_team_name, raw_ptrs.len()), 204.0);
+        c.text(bx_sq + 44.0, r3y + 6.0, FontStyle::Caption, &tlbl, theme::SECONDARY);
+        if c.md_pill(bx_sq + 252.0, r3y, 38.0, 26.0, ">", false, theme::SURFACE_HIGH, theme::TEXT_PRIMARY) {
+            ui.scout_team_idx = (ui.scout_team_idx + 1) % all_db_teams.len();
+            ui.scout_scroll = 0;
+        }
+        // Team Skill Presets (rebalance any loaded team in 1 click!)
+        let mut px_pre = bx_sq + 300.0;
+        if px + pw > px_pre + 236.0 {
+            for &(lbl, pct, bg, fg) in &[
+                ("Team 90%", 90i32, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER),
+                ("Team 75%", 75i32, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER),
+                ("Weak 25%", 25i32, theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER),
+            ] {
+                if c.md_pill(px_pre, r3y, 74.0, 26.0, lbl, false, bg, fg) {
+                    for &p in &raw_ptrs {
+                        if !player::has_player_snapshot(p) { player::save_player_snapshot(p); }
+                        player::apply_team_preset_pct(p, pct);
+                    }
+                    ui.status_msg = format!("Applied {} skill preset to {} ({} players)", lbl, loaded_team_name, raw_ptrs.len());
+                }
+                px_pre += 80.0;
+            }
+        }
+    } else if ipl_mode {
+        let hint_w = (px + pw - bx_sq).max(80.0);
+        let msg = if let Some(ref needs) = ipl_needs {
+            if retain_view {
+                format!("Retain {} • RTM {} • Go {}  |  {}", retain_cnt, rtm_cnt, letgo_cnt, needs.summary)
+            } else if target_view {
+                format!("Must Buy {}  |  {}", mustbuy_cnt, needs.summary)
+            } else {
+                needs.summary.clone()
+            }
+        } else {
+            "IPL Retention & Auction Round Advisor".to_string()
+        };
+        let hclip = c.ellipsize(FontStyle::Caption, &msg, hint_w);
+        c.text(bx_sq, r3y + 6.0, FontStyle::Caption, &hclip, if retain_view || target_view { theme::PRIMARY } else { theme::SECONDARY });
     } else {
         let hint_w = (px + pw - bx_sq).max(80.0);
         let hclip = c.ellipsize(FontStyle::Caption, "Auto-picks balanced WK, Bat, AR, Pace & Spin squad & loads to Drawer", hint_w);
@@ -2087,18 +2487,18 @@ unsafe fn draw_tab_scout_invest(
     let col_rating = col_score - 134.0;
     let col_name_w = (col_rating - px - 18.0).max(120.0);
 
-    let list_hdr = if ui.scout_src == 0 && screen_lists.len() > 1 {
-        format!("PLAYER ({})  •  {}", filtered.len(), screen_lists[ui.scout_tbl_idx].0)
+    let list_hdr = if ui.scout_src == 0 && !screen_lists.is_empty() {
+        format!("PLAYER ({})  •  {}", filtered.len(), screen_lists[ui.scout_tbl_idx].label)
     } else {
         format!("PLAYER ({})", filtered.len())
     };
     c.text(px + 10.0, hdr_y, FontStyle::Caption, &list_hdr, theme::TEXT_MUTED);
     c.text(col_rating, hdr_y, FontStyle::Caption, "SKILL (NOW -> PEAK)", theme::SECONDARY);
-    c.text(col_score, hdr_y, FontStyle::Caption, "SCORE", theme::PRIMARY);
-    c.text(col_verdict, hdr_y, FontStyle::Caption, "PICK", theme::TEXT_MUTED);
+    c.text(col_score, hdr_y, FontStyle::Caption, if retain_view || target_view { "FIT" } else { "SCORE" }, theme::PRIMARY);
+    c.text(col_verdict, hdr_y, FontStyle::Caption, if retain_view { "RETAIN?" } else if target_view { "TARGET" } else { "PICK" }, theme::TEXT_MUTED);
 
-    let detail_h = 84.0;
-    let detail_y = y + h - detail_h - 12.0;
+    let detail_h = 108.0;
+    let detail_y = y + h - detail_h - 10.0;
     let list_top = hdr_y + 20.0;
     let list_h = (detail_y - 10.0 - list_top).max(80.0);
     let row_pitch = 42.0;
@@ -2180,8 +2580,10 @@ unsafe fn draw_tab_scout_invest(
                 ui.scout_selected = r.ptr;
             }
 
+            let adv = advice_map.get(&r.ptr);
             let disp_name = if ipl_mode {
-                format!("{}  [{}]", r.name, if r.is_overseas { "OVS" } else { "IND" })
+                let mine = if adv.map_or(false, |a| a.in_my_squad) { " • MINE" } else { "" };
+                format!("{}  [{}]{}", r.name, if r.is_overseas { "OVS" } else { "IND" }, mine)
             } else {
                 r.name.clone()
             };
@@ -2195,8 +2597,17 @@ unsafe fn draw_tab_scout_invest(
             let nm = c.ellipsize(FontStyle::Body, &disp_name, col_name_w);
             c.text(px + 12.0, ry_row + 3.0, FontStyle::Body, &nm, name_col);
 
-            let sub = format!("Age {}  •  {}", r.age, r.role_label);
-            c.text(px + 12.0, ry_row + 20.0, FontStyle::Caption, &sub, theme::TEXT_SECONDARY);
+            let sub = if let Some(a) = adv {
+                if retain_view || target_view {
+                    format!("{}y • {} • {}", r.age, a.role_bucket, a.reason)
+                } else {
+                    format!("Age {}  •  {}", r.age, r.role_label)
+                }
+            } else {
+                format!("Age {}  •  {}", r.age, r.role_label)
+            };
+            let sub_clip = c.ellipsize(FontStyle::Caption, &sub, col_name_w);
+            c.text(px + 12.0, ry_row + 20.0, FontStyle::Caption, &sub_clip, theme::TEXT_SECONDARY);
 
             // Clean single skill readout relevant to role
             let skill_txt = if r.is_ar {
@@ -2208,17 +2619,27 @@ unsafe fn draw_tab_scout_invest(
             };
             c.text(col_rating, ry_row + 10.0, FontStyle::Label, &skill_txt, theme::TEXT_PRIMARY);
 
-            c.text(col_score, ry_row + 9.0, FontStyle::Subtitle, &format!("{}", r.invest_score), theme::PRIMARY);
+            let score_val = if let Some(a) = adv {
+                if retain_view || target_view { a.fit_score } else { r.invest_score }
+            } else {
+                r.invest_score
+            };
+            c.text(col_score, ry_row + 9.0, FontStyle::Subtitle, &format!("{}", score_val), theme::PRIMARY);
 
-            let (v_bg, v_fg) = match r.verdict {
-                "WONDERKID" | "LOCAL GEM" | "MARQUEE" => (theme::PRIMARY, theme::ON_PRIMARY),
-                "XI LOCK" | "STEAL BUY" => (theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER),
-                "CALL UP!" | "XI STARTER" => (theme::TERTIARY_CONTAINER, theme::ON_TERTIARY_CONTAINER),
-                "DROP" | "SKIP OVS" | "INELIG" => (theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER),
+            let badge_txt = if let Some(a) = adv {
+                if retain_view || target_view { a.action } else { r.verdict }
+            } else {
+                r.verdict
+            };
+            let (v_bg, v_fg) = match badge_txt {
+                "RETAIN" | "MUST BUY" | "WONDERKID" | "LOCAL GEM" | "MARQUEE" => (theme::PRIMARY, theme::ON_PRIMARY),
+                "TARGET" | "XI LOCK" | "STEAL BUY" => (theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER),
+                "RTM / BID" | "VALUE" | "CALL UP!" | "XI STARTER" => (theme::TERTIARY_CONTAINER, theme::ON_TERTIARY_CONTAINER),
+                "LET GO" | "SKIP" | "DROP" | "SKIP OVS" | "INELIG" => (theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER),
                 _ => (theme::SURFACE_HIGH, theme::TEXT_SECONDARY),
             };
             c.rounded_rect(col_verdict, ry_row + 6.0, col_verdict_w, row_h - 12.0, 7.0, v_bg);
-            c.text_centered(col_verdict, ry_row + 6.0, col_verdict_w, row_h - 12.0, FontStyle::Caption, r.verdict, v_fg);
+            c.text_centered(col_verdict, ry_row + 6.0, col_verdict_w, row_h - 12.0, FontStyle::Caption, badge_txt, v_fg);
         }
 
         // Scrollbar indicator
@@ -2234,9 +2655,9 @@ unsafe fn draw_tab_scout_invest(
     }
 
     // ------------------------------------------------------------------
-    // Clean Bottom Summary Card
+    // Obsidian Player Benchmark & Compare Card
     // ------------------------------------------------------------------
-    c.rounded_rect(px, detail_y, pw, detail_h, 12.0, theme::SURFACE_CONTAINER);
+    c.rounded_rect(px, detail_y, pw, detail_h, 12.0, theme::SURFACE_CARD);
     c.rounded_outline(
         px,
         detail_y,
@@ -2244,36 +2665,115 @@ unsafe fn draw_tab_scout_invest(
         detail_h,
         12.0,
         1.1,
-        if ipl_mode { theme::TERTIARY } else { theme::SECONDARY },
+        if ipl_mode { theme::TERTIARY } else { theme::PRIMARY },
     );
 
     if let Some(sel) = filtered.iter().find(|r| r.ptr == ui.scout_selected) {
-        let head = format!(
-            "{}  •  {} ({} yrs)  •  Now {} -> Peak {}",
-            sel.name, sel.role_label, sel.age, sel.cur_ovr, sel.peak_ovr
-        );
-        let h_clip = c.ellipsize(FontStyle::Subtitle, &head, (pw - 220.0).max(160.0));
-        c.text(px + 14.0, detail_y + 14.0, FontStyle::Subtitle, &h_clip, theme::TEXT_PRIMARY);
+        let cmp_rep = if ui.scout_compare_ptr != 0 && ui.scout_compare_ptr != sel.ptr {
+            evaluate_scout_list(&[ui.scout_compare_ptr], ipl_mode, ui.intl_format, mode_team_ptr)
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        let head = if let Some(ref cp) = cmp_rep {
+            format!(
+                "{} ({}y, Bat {} / Bwl {})   vs   {} ({}y, Bat {} / Bwl {})",
+                sel.name, sel.age, sel.bat_cur, sel.bowl_cur,
+                cp.name, cp.age, cp.bat_cur, cp.bowl_cur
+            )
+        } else {
+            let worth_str = if ipl_mode {
+                let w_val = advice_map.get(&sel.ptr).map(|a| a.worth).unwrap_or(0);
+                if w_val >= 1_000_000 {
+                    format!("  •  Worth {:.2}M", w_val as f32 / 1_000_000.0)
+                } else if w_val >= 1_000 {
+                    format!("  •  Worth {}k", w_val / 1_000)
+                } else if w_val > 0 {
+                    format!("  •  Worth {}", w_val)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                "{}  •  {} ({} yrs)  •  Fit {}%  •  Form {}/{}%{}{}",
+                sel.name, sel.role_label, sel.age, sel.fit_pct, sel.bat_form, sel.bowl_form,
+                worth_str,
+                if sel.injured { "  •  INJURED" } else { "" }
+            )
+        };
+        let h_clip = c.ellipsize(FontStyle::Subtitle, &head, pw - 28.0);
+        c.text(px + 14.0, detail_y + 9.0, FontStyle::Subtitle, &h_clip, theme::TEXT_PRIMARY);
 
-        let sub_line = format!(
-            "Fitness {}%   •   Form: Bat {}% / Bowl {}%{}",
-            sel.fit_pct,
-            sel.bat_form,
-            sel.bowl_form,
-            if sel.injured { "   •   INJURED" } else { "" }
-        );
-        let s_clip = c.ellipsize(FontStyle::Body, &sub_line, (pw - 220.0).max(160.0));
-        c.text(px + 14.0, detail_y + 44.0, FontStyle::Body, &s_clip, theme::TEXT_SECONDARY);
+        // Dual-layer Starting → Peak vs 100% Max Benchmark bars (3 clean columns!)
+        let bar_y = detail_y + 36.0;
+        let field_pct = player::get_stat_pct(sel.ptr, player::OFF_FIELDING);
+        let bw3 = (pw - 56.0) / 3.0;
+        c.draw_benchmark_bar(px + 14.0, bar_y, bw3, "Bat Skill", sel.bat_cur, sel.bat_peak, 100, theme::PRIMARY);
+        c.draw_benchmark_bar(px + 28.0 + bw3, bar_y, bw3, "Bowl Skill", sel.bowl_cur, sel.bowl_peak, 100, theme::SECONDARY);
+        c.draw_benchmark_bar(px + 42.0 + bw3 * 2.0, bar_y, bw3, "Fielding", field_pct, field_pct, 100, theme::TERTIARY);
 
-        let bx0 = px + pw - 202.0;
-        let by0 = detail_y + 26.0;
-        if c.md_pill(bx0, by0, 86.0, 32.0, "Max Form", false, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER) {
-            player::set_form_pct(sel.ptr, player::OFF_BAT_FORM, 100);
-            player::set_form_pct(sel.ptr, player::OFF_BOWL_FORM, 100);
-            player::heal_player(sel.ptr);
-            ui.status_msg = format!("Set 100% Form & Healed {}", sel.name);
+        // Inline Quick-Tweak + Compare + Snapshot Pills
+        let ty = detail_y + 70.0;
+        let mut tx = px + 14.0;
+        if c.md_pill(tx, ty, 74.0, 26.0, "Bat +10%", false, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER) {
+            if !player::has_player_snapshot(sel.ptr) { player::save_player_snapshot(sel.ptr); }
+            let cur = player::get_stat_pct(sel.ptr, player::OFF_BAT_ABILITY);
+            player::set_stat_pct(sel.ptr, player::OFF_BAT_ABILITY, (cur + 10).min(1600), 1600);
+            ui.status_msg = format!("{} Bat Skill → {}%", sel.name, (cur + 10).min(1600));
         }
-        if c.md_pill(bx0 + 94.0, by0, 96.0, 32.0, "Edit Player ->", true, theme::PRIMARY, theme::ON_PRIMARY) {
+        tx += 80.0;
+        if c.md_pill(tx, ty, 74.0, 26.0, "Bat 100%", false, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER) {
+            if !player::has_player_snapshot(sel.ptr) { player::save_player_snapshot(sel.ptr); }
+            player::set_stat_pct(sel.ptr, player::OFF_BAT_ABILITY, 100, 1600);
+            ui.status_msg = format!("{} Bat Skill → 100%", sel.name);
+        }
+        tx += 80.0;
+        if c.md_pill(tx, ty, 80.0, 26.0, "Bowl +10%", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) {
+            if !player::has_player_snapshot(sel.ptr) { player::save_player_snapshot(sel.ptr); }
+            let cur = player::get_stat_pct(sel.ptr, player::OFF_BOWL_ABILITY);
+            player::set_stat_pct(sel.ptr, player::OFF_BOWL_ABILITY, (cur + 10).min(1600), 1600);
+            ui.status_msg = format!("{} Bowl Skill → {}%", sel.name, (cur + 10).min(1600));
+        }
+        tx += 86.0;
+        if c.md_pill(tx, ty, 80.0, 26.0, "Bowl 100%", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) {
+            if !player::has_player_snapshot(sel.ptr) { player::save_player_snapshot(sel.ptr); }
+            player::set_stat_pct(sel.ptr, player::OFF_BOWL_ABILITY, 100, 1600);
+            ui.status_msg = format!("{} Bowl Skill → 100%", sel.name);
+        }
+        tx += 86.0;
+        let is_pinned = ui.scout_compare_ptr == sel.ptr;
+        if c.md_pill(
+            tx, ty, 84.0, 26.0,
+            if is_pinned { "Unpin Cmp" } else { "Pin Compare" },
+            is_pinned,
+            theme::SURFACE_HIGH, theme::TEXT_PRIMARY,
+        ) {
+            ui.scout_compare_ptr = if is_pinned { 0 } else { sel.ptr };
+            ui.status_msg = if is_pinned { "Cleared compare slot".into() } else { format!("Pinned {} — click another player to compare!", sel.name) };
+        }
+        tx += 90.0;
+        let has_snap = player::has_player_snapshot(sel.ptr);
+        if c.md_pill(
+            tx, ty, 78.0, 26.0,
+            if has_snap { "Restore" } else { "Max Form" },
+            has_snap,
+            if has_snap { theme::TERTIARY_CONTAINER } else { theme::PRIMARY_CONTAINER },
+            if has_snap { theme::ON_TERTIARY_CONTAINER } else { theme::ON_PRIMARY_CONTAINER },
+        ) {
+            if has_snap {
+                player::restore_player_snapshot(sel.ptr);
+                ui.status_msg = format!("Restored {} to pre-edit snapshot!", sel.name);
+            } else {
+                player::set_form_pct(sel.ptr, player::OFF_BAT_FORM, 100);
+                player::set_form_pct(sel.ptr, player::OFF_BOWL_FORM, 100);
+                player::heal_player(sel.ptr);
+                ui.status_msg = format!("Set 100% Form & Healed {}", sel.name);
+            }
+        }
+        if c.md_pill(px + pw - 108.0, ty, 94.0, 26.0, "Full Edit →", true, theme::PRIMARY, theme::ON_PRIMARY) {
             player::with_registry(|reg| {
                 reg.record_player(sel.ptr, Some(sel.name.clone()));
             });
@@ -2594,11 +3094,13 @@ unsafe fn draw_tab_logger(
     ) {
         let next = !log_on;
         MOD_LOGGER_ENABLED.store(next, Ordering::Relaxed);
+        let my_only_now = MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed);
+        logger::save_config_flags(next, my_only_now);
         if next {
-            let (nm, nt) = logger::scan_and_log_all(MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed));
-            ui.status_msg = format!("Career Logger ON — synced +{} matches & +{} trophies", nm, nt);
+            let (nm, nt) = logger::scan_and_log_all(my_only_now);
+            ui.status_msg = format!("Career Logger ON (saved) — synced +{} matches & +{} trophies", nm, nt);
         } else {
-            ui.status_msg = "Career Logger -> OFF".into();
+            ui.status_msg = "Career Logger -> OFF (saved)".into();
         }
     }
 
@@ -2614,8 +3116,9 @@ unsafe fn draw_tab_logger(
     ) {
         let next = !my_only;
         MOD_LOGGER_MY_ONLY.store(next, Ordering::Relaxed);
+        logger::save_config_flags(MOD_LOGGER_ENABLED.load(Ordering::Relaxed), next);
         ui.status_msg = format!(
-            "Logger Scope -> {}",
+            "Logger Scope -> {} (saved)",
             if next { "My Teams Only" } else { "All Matches & Major Tournaments" }
         );
     }
@@ -2637,42 +3140,32 @@ unsafe fn draw_tab_logger(
     let stat_txt = c.ellipsize(FontStyle::Caption, &summary.last_status, (pw - 336.0).max(80.0));
     c.text(px + 334.0, ay + 8.0, FontStyle::Caption, &stat_txt, theme::SECONDARY);
 
-    // 3 Metric Tiles
+    // 4 Hero KPI Cards (Obsidian Telemetry Pro)
     let my_y = ay + 40.0;
-    let tw = (pw - 24.0) / 3.0;
-    let metrics: [(&str, String, [u8; 4]); 3] = [
-        ("MATCHES LOGGED", format!("{}", summary.matches_logged), theme::PRIMARY),
-        ("YEARS TRACKED", format!("{}", summary.years_count), theme::SECONDARY),
-        ("TROPHIES / MILESTONES", format!("{}", summary.trophies_logged), theme::TERTIARY),
-    ];
-    for (i, (lbl, val, col)) in metrics.iter().enumerate() {
-        let tx = px + (i as f32) * (tw + 12.0);
-        c.rounded_rect(tx, my_y, tw, 56.0, 10.0, theme::SURFACE_CONTAINER);
-        c.rounded_outline(tx, my_y, tw, 56.0, 10.0, 1.0, theme::OUTLINE_SUBTLE);
-        c.text(tx + 12.0, my_y + 8.0, FontStyle::Caption, lbl, theme::TEXT_MUTED);
-        c.text(tx + 12.0, my_y + 26.0, FontStyle::Title, val, *col);
-    }
+    let tw = (pw - 36.0) / 4.0;
+    c.draw_kpi_card(px, my_y, tw, 60.0, "MATCHES LOGGED", &format!("{}", summary.matches_logged), theme::PRIMARY);
+    c.draw_kpi_card(px + tw + 12.0, my_y, tw, 60.0, "PLAYERS TRACKED", &format!("{}", summary.players_tracked), theme::SECONDARY);
+    c.draw_kpi_card(px + (tw + 12.0) * 2.0, my_y, tw, 60.0, "YEARS TRACKED", &format!("{}", summary.years_count), theme::PRIMARY);
+    c.draw_kpi_card(px + (tw + 12.0) * 3.0, my_y, tw, 60.0, "TROPHIES / CUPS", &format!("{}", summary.trophies_logged), theme::TERTIARY);
 
     // Folder Structure Overview Card
     let fy = my_y + 66.0;
-    c.rounded_rect(px, fy, pw, 84.0, 10.0, theme::SURFACE_CONTAINER);
-    c.rounded_outline(px, fy, pw, 84.0, 10.0, 1.0, theme::OUTLINE_SUBTLE);
+    c.rounded_rect(px, fy, pw, 88.0, 10.0, theme::SURFACE_CONTAINER);
+    c.rounded_outline(px, fy, pw, 88.0, 10.0, 1.0, theme::OUTLINE_SUBTLE);
     let path_clip = c.ellipsize(FontStyle::Caption, &format!("Folder: {}", summary.log_dir), pw - 24.0);
     c.text(px + 12.0, fy + 8.0, FontStyle::Caption, &path_clip, theme::PRIMARY);
-    c.text(
-        px + 12.0,
-        fy + 29.0,
+    let line1 = c.ellipsize(
         FontStyle::Caption,
-        "Datasets: index.json  •  matches_master.csv  •  matches_my_team.csv  •  trophies_master.json/.csv",
-        theme::TEXT_PRIMARY,
+        "Datasets: matches_master.csv • matches_my_team.csv • players_career_master.csv • trophies_master.json",
+        pw - 24.0,
     );
-    c.text(
-        px + 12.0,
-        fy + 50.0,
+    c.text(px + 12.0, fy + 30.0, FontStyle::Caption, &line1, theme::TEXT_PRIMARY);
+    let line2 = c.ellipsize(
         FontStyle::Caption,
-        "Per Year: seasons/<year>/season_summary.json  ->  <competition>/series_matches.csv & scorecards/*.json + .md",
-        theme::TEXT_SECONDARY,
+        "Stories: players/<id_name>/story.md + match_log.csv (Dom/Fran/Intl, Growth/Drops, Dismissals & Wkts)",
+        pw - 24.0,
     );
+    c.text(px + 12.0, fy + 52.0, FontStyle::Caption, &line2, theme::TEXT_SECONDARY);
 
     // Recent Logged Matches Preview
     let list_hdr = fy + 94.0;
@@ -2733,5 +3226,267 @@ unsafe fn draw_tab_logger(
                 c.text(px + pw * 0.60, ry_row + 3.0, FontStyle::Caption, &tb, theme::TEXT_MUTED);
             }
         }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Tab 10: Multi-Year Future AI Holiday Simulator + Compact Live HUD
+// --------------------------------------------------------------------------
+unsafe fn draw_tab_ai_sim(
+    c: &GlCanvas,
+    ui: &mut UiState,
+    x: f32,
+    y: f32,
+    w: f32,
+    _h: f32,
+) {
+    let snap = sim::get_snapshot();
+    let px = x + 18.0;
+    let pw = w - 36.0;
+    let py = y + 14.0;
+
+    // 4 Hero KPI Cards
+    let kw = (pw - 36.0) / 4.0;
+    c.draw_kpi_card(px, py, kw, 62.0, "CURRENT SEASON", &format!("{}", snap.current_year), theme::PRIMARY);
+    c.draw_kpi_card(
+        px + kw + 12.0,
+        py,
+        kw,
+        62.0,
+        "TARGET SEASON",
+        &format!("{}", if snap.active { snap.target_year } else { snap.current_year + ui.sim_years }),
+        if snap.active { theme::TERTIARY } else { theme::SECONDARY },
+    );
+    c.draw_kpi_card(
+        px + (kw + 12.0) * 2.0,
+        py,
+        kw,
+        62.0,
+        "GAME DATE / DAY",
+        &format!("Day {}", snap.current_day),
+        theme::PRIMARY,
+    );
+    c.draw_kpi_card(
+        px + (kw + 12.0) * 3.0,
+        py,
+        kw,
+        62.0,
+        "MATCHES AI-PLAYED",
+        &format!("{}", snap.matches_skipped),
+        theme::TERTIARY,
+    );
+
+    // Horizon Picker Bar (+1, +2, +3, +5, +10, -1, +1)
+    let hy = py + 76.0;
+    c.rounded_rect(px, hy, pw, 72.0, 12.0, theme::SURFACE_CONTAINER);
+    c.rounded_outline(px, hy, pw, 72.0, 12.0, 1.0, theme::OUTLINE_SUBTLE);
+    c.text(
+        px + 14.0,
+        hy + 8.0,
+        FontStyle::Subtitle,
+        &format!("Simulate Future Years: +{} Season{} (Until {})", ui.sim_years, if ui.sim_years == 1 { "" } else { "s" }, snap.current_year + ui.sim_years),
+        theme::TEXT_PRIMARY,
+    );
+
+    let mut bx = px + 14.0;
+    let by_p = hy + 34.0;
+    for &(yrs, lbl) in &[(1, "+1 Yr"), (2, "+2 Yrs"), (3, "+3 Yrs"), (5, "+5 Yrs"), (10, "+10 Yrs"), (20, "+20 Yrs")] {
+        let act = ui.sim_years == yrs;
+        if c.md_pill(bx, by_p, 68.0, 28.0, lbl, act, theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER) && !snap.active {
+            ui.sim_years = yrs;
+        }
+        bx += 74.0;
+    }
+    if c.md_pill(bx + 6.0, by_p, 42.0, 28.0, "-1", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) && !snap.active {
+        ui.sim_years = (ui.sim_years - 1).max(1);
+    }
+    if c.md_pill(bx + 54.0, by_p, 42.0, 28.0, "+1", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) && !snap.active {
+        ui.sim_years = (ui.sim_years + 1).min(50);
+    }
+
+    // Start / Stop Big Action CTA on right of Horizon card
+    let cta_w = (px + pw - 14.0 - (bx + 112.0)).clamp(150.0, 230.0);
+    let cta_x = px + pw - 14.0 - cta_w;
+    if snap.active {
+        if c.md_pill(cta_x, hy + 18.0, cta_w, 36.0, "STOP SIMULATION", true, theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER) {
+            sim::stop_simulation("Stopped manually by user");
+            ui.status_msg = "AI Future Simulation stopped".into();
+        }
+    } else {
+        let lbl = format!("START SIM -> {}", snap.current_year + ui.sim_years);
+        if c.md_pill(cta_x, hy + 18.0, cta_w, 36.0, &lbl, true, theme::PRIMARY, theme::ON_PRIMARY) {
+            match sim::start_simulation(ui.sim_years) {
+                Ok(msg) => {
+                    ui.status_msg = msg;
+                    if sim::SIM_HIDE_MENU_ON_START.load(Ordering::Relaxed) {
+                        ui.menu_open = false;
+                    }
+                }
+                Err(err) => {
+                    ui.status_msg = err;
+                }
+            }
+        }
+    }
+
+    // AI Control Switches (2 columns)
+    let sy = hy + 84.0;
+    let sw_w = (pw - 12.0) * 0.5;
+    let ai_mine = sim::SIM_AI_MY_TEAM.load(Ordering::Relaxed);
+    if c.md_switch(
+        px,
+        sy,
+        sw_w,
+        54.0,
+        ai_mine,
+        "Full Game AI Control on My Teams",
+        "Contracts, renewals, auctions, XIs & match play handled by AI",
+    ) {
+        let next = !ai_mine;
+        sim::SIM_AI_MY_TEAM.store(next, Ordering::Relaxed);
+        ui.status_msg = format!("AI control on user teams -> {}", if next { "ON" } else { "OFF" });
+    }
+
+    let auto_tr = sim::SIM_AUTO_TRAIN_DURING_SIM.load(Ordering::Relaxed);
+    if c.md_switch(
+        px + sw_w + 12.0,
+        sy,
+        sw_w,
+        54.0,
+        auto_tr,
+        "Auto-Assign Squad Training Each Year",
+        "Applies balanced fitness & skill training automatically",
+    ) {
+        let next = !auto_tr;
+        sim::SIM_AUTO_TRAIN_DURING_SIM.store(next, Ordering::Relaxed);
+        ui.status_msg = format!("Sim auto-training -> {}", if next { "ON" } else { "OFF" });
+    }
+
+    let sy2 = sy + 64.0;
+    let hide_on_start = sim::SIM_HIDE_MENU_ON_START.load(Ordering::Relaxed);
+    if c.md_switch(
+        px,
+        sy2,
+        sw_w,
+        52.0,
+        hide_on_start,
+        "Auto-Hide F2 Menu on Start (HUD Pill)",
+        "Shows compact live HUD bar at top so you can watch screens fly",
+    ) {
+        sim::SIM_HIDE_MENU_ON_START.store(!hide_on_start, Ordering::Relaxed);
+    }
+
+    // Simulation Speed Card
+    c.rounded_rect(px + sw_w + 12.0, sy2, sw_w, 52.0, 12.0, theme::SURFACE_CONTAINER);
+    c.rounded_outline(px + sw_w + 12.0, sy2, sw_w, 52.0, 12.0, 1.0, theme::OUTLINE_SUBTLE);
+    c.text(px + sw_w + 24.0, sy2 + 6.0, FontStyle::Caption, "SIMULATION STEP PACING", theme::TEXT_MUTED);
+    let cur_delay = sim::SIM_SPEED_DELAY_FRAMES.load(Ordering::Relaxed);
+    let mut spx = px + sw_w + 24.0;
+    for &(d_val, lbl) in &[(1u32, "Turbo (1f)"), (2u32, "Fast (2f)"), (5u32, "Smooth (5f)"), (10u32, "Safe (10f)")] {
+        let sw_p = (sw_w - 42.0) / 4.0;
+        if c.md_pill(spx, sy2 + 21.0, sw_p, 24.0, lbl, cur_delay == d_val, theme::TERTIARY_CONTAINER, theme::ON_TERTIARY_CONTAINER) {
+            sim::SIM_SPEED_DELAY_FRAMES.store(d_val, Ordering::Relaxed);
+        }
+        spx += sw_p + 6.0;
+    }
+
+    // Live Telemetry & Safety Info Card
+    let ty = sy2 + 66.0;
+    c.rounded_rect(px, ty, pw, 152.0, 12.0, theme::SURFACE_CONTAINER);
+    c.rounded_outline(
+        px,
+        ty,
+        pw,
+        152.0,
+        12.0,
+        1.0,
+        if snap.active { theme::PRIMARY } else { theme::OUTLINE_SUBTLE },
+    );
+    let hdr_col = if snap.active { theme::PRIMARY } else { theme::TEXT_PRIMARY };
+    let hdr_txt = if snap.active {
+        format!("ACTIVE SIMULATION  •  {}  ->  Season {}", snap.date_str, snap.target_year)
+    } else {
+        format!("SIMULATOR STATUS  •  {}", snap.date_str)
+    };
+    c.text(px + 14.0, ty + 12.0, FontStyle::Subtitle, &c.ellipsize(FontStyle::Subtitle, &hdr_txt, pw - 28.0), hdr_col);
+    c.text(
+        px + 14.0,
+        ty + 38.0,
+        FontStyle::Body,
+        &c.ellipsize(FontStyle::Body, &format!("Screen: {}   |   Steps: {}   |   Status: {}", snap.screen_name, snap.steps, snap.status), pw - 28.0),
+        theme::SECONDARY,
+    );
+    c.text(
+        px + 14.0,
+        ty + 66.0,
+        FontStyle::Caption,
+        "How Game AI Handles Your Teams:",
+        theme::TEXT_PRIMARY,
+    );
+    c.text(
+        px + 14.0,
+        ty + 86.0,
+        FontStyle::Caption,
+        "• Transfers & Contracts: Hooks AI renewal & bidding passes so the game's AI renews & bids for your Domestic/IPL squad too.",
+        theme::TEXT_SECONDARY,
+    );
+    c.text(
+        px + 14.0,
+        ty + 105.0,
+        FontStyle::Caption,
+        "• Matches & XIs: Uses the game's AI selector to pick optimal pitch/format XIs, skips play with AI control, and logs results if Logger is ON.",
+        theme::TEXT_SECONDARY,
+    );
+    c.text(
+        px + 14.0,
+        ty + 124.0,
+        FontStyle::Caption,
+        "• Watchdog Safety: Automatically pauses if an unknown prompt/screen stalls >20s, and never accepts captaincy resignation or team switches.",
+        theme::TEXT_SECONDARY,
+    );
+}
+
+pub unsafe fn draw_sim_floating_hud(win_w: f32, _win_h: f32) {
+    let mut ui = UI.lock().unwrap();
+    let clicked = ui.mouse_clicked;
+    ui.mouse_clicked = false;
+    let _ = ui.scroll_delta;
+    ui.scroll_delta = 0;
+
+    let Some(c) = GlCanvas::begin(win_w, _win_h, ui.mouse_x, ui.mouse_y, clicked, ui.mouse_down) else {
+        return;
+    };
+
+    let snap = sim::get_snapshot();
+    let hw = 590.0_f32.min(win_w - 24.0);
+    let hh = 44.0;
+    let hx = ((win_w - hw) * 0.5).max(12.0);
+    let hy = 10.0;
+    *HUD_RECT.lock().unwrap() = (hx, hy, hw, hh);
+
+    c.elevation_shadow(hx, hy, hw, hh, 12.0);
+    c.rounded_rect(hx, hy, hw, hh, 12.0, theme::SURFACE_HEADER);
+    c.rounded_outline(hx, hy, hw, hh, 12.0, 1.2, theme::PRIMARY);
+
+    c.circle(hx + 18.0, hy + 22.0, 5.0, theme::PRIMARY);
+    let prog_txt = format!(
+        "AI SIM {} -> {}  •  Day {}  •  Skip {}  ({})",
+        snap.current_year, snap.target_year, snap.current_day, snap.matches_skipped, snap.screen_name
+    );
+    let txt_w = (hw - 224.0).max(120.0);
+    let clipped = c.ellipsize(FontStyle::Label, &prog_txt, txt_w);
+    c.text(hx + 30.0, hy + 14.0, FontStyle::Label, &clipped, theme::TEXT_PRIMARY);
+
+    let menu_x = hx + hw - 186.0;
+    if c.md_pill(menu_x, hy + 8.0, 82.0, 28.0, "Menu [F2]", false, theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER) {
+        ui.menu_open = true;
+        ui.tab = Tab::AiSim;
+    }
+    let stop_x = hx + hw - 96.0;
+    if c.md_pill(stop_x, hy + 8.0, 84.0, 28.0, "STOP SIM", true, theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER) {
+        sim::stop_simulation("Stopped from HUD");
+        ui.status_msg = "AI Future Simulation stopped".into();
+        ui.menu_open = true;
+        ui.tab = Tab::AiSim;
     }
 }

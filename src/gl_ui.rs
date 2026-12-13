@@ -79,54 +79,56 @@ type GlActiveTextureFn = unsafe extern "system" fn(u32);
 type SdlGetProcAddrFn = unsafe extern "C" fn(*const c_char) -> *const c_void;
 
 // --------------------------------------------------------------------------
-// Material Design 3 Dark Theme Tokens ("Cricket Emerald Studio")
+// Obsidian Telemetry Pro Theme Tokens (Linear / FM24 / Arc Inspired)
 // --------------------------------------------------------------------------
 pub mod theme {
-    pub const SCRIM: [u8; 4] = [6, 9, 14, 138];
-    pub const SURFACE: [u8; 4] = [18, 22, 31, 248];
-    pub const SURFACE_RAIL: [u8; 4] = [13, 16, 23, 250];
-    pub const SURFACE_HEADER: [u8; 4] = [22, 27, 38, 252];
-    pub const SURFACE_CARD: [u8; 4] = [26, 31, 43, 244];
-    pub const SURFACE_CONTAINER: [u8; 4] = [33, 40, 55, 244];
-    pub const SURFACE_HIGH: [u8; 4] = [44, 53, 72, 248];
-    pub const SURFACE_PRESSED: [u8; 4] = [56, 68, 92, 252];
+    pub const SCRIM: [u8; 4] = [4, 7, 11, 155];
+    pub const SURFACE: [u8; 4] = [13, 17, 23, 250];          // #0D1117
+    pub const SURFACE_RAIL: [u8; 4] = [10, 13, 18, 252];     // #0A0D12
+    pub const SURFACE_HEADER: [u8; 4] = [17, 22, 29, 253];   // #11161D
+    pub const SURFACE_CARD: [u8; 4] = [22, 27, 34, 248];     // #161B22
+    pub const SURFACE_CONTAINER: [u8; 4] = [28, 34, 44, 248];// #1C222C
+    pub const SURFACE_HIGH: [u8; 4] = [38, 46, 58, 250];     // #262E3A
+    pub const SURFACE_PRESSED: [u8; 4] = [48, 58, 72, 252];  // #303A48
 
-    pub const OUTLINE: [u8; 4] = [64, 76, 99, 175];
-    pub const OUTLINE_SUBTLE: [u8; 4] = [48, 57, 76, 130];
+    pub const OUTLINE: [u8; 4] = [52, 62, 76, 200];          // #343E4C
+    pub const OUTLINE_SUBTLE: [u8; 4] = [42, 50, 61, 165];   // #2A323D
 
-    pub const PRIMARY: [u8; 4] = [78, 205, 155, 255];
-    pub const ON_PRIMARY: [u8; 4] = [9, 38, 28, 255];
-    pub const PRIMARY_CONTAINER: [u8; 4] = [25, 76, 58, 245];
-    pub const ON_PRIMARY_CONTAINER: [u8; 4] = [174, 246, 214, 255];
+    pub const PRIMARY: [u8; 4] = [16, 185, 129, 255];        // #10B981 Emerald
+    pub const ON_PRIMARY: [u8; 4] = [6, 32, 23, 255];
+    pub const PRIMARY_CONTAINER: [u8; 4] = [16, 58, 44, 245];
+    pub const ON_PRIMARY_CONTAINER: [u8; 4] = [167, 243, 208, 255];
 
-    pub const SECONDARY: [u8; 4] = [122, 182, 255, 255];
-    pub const SECONDARY_CONTAINER: [u8; 4] = [33, 56, 90, 240];
-    pub const ON_SECONDARY_CONTAINER: [u8; 4] = [196, 226, 255, 255];
+    pub const SECONDARY: [u8; 4] = [56, 189, 248, 255];      // #38BDF8 Sky
+    pub const SECONDARY_CONTAINER: [u8; 4] = [18, 48, 70, 245];
+    pub const ON_SECONDARY_CONTAINER: [u8; 4] = [186, 230, 253, 255];
 
-    pub const TERTIARY: [u8; 4] = [255, 194, 102, 255];
-    pub const TERTIARY_CONTAINER: [u8; 4] = [84, 58, 22, 240];
-    pub const ON_TERTIARY_CONTAINER: [u8; 4] = [255, 226, 178, 255];
+    pub const TERTIARY: [u8; 4] = [245, 158, 11, 255];       // #F59E0B Amber
+    pub const TERTIARY_CONTAINER: [u8; 4] = [68, 44, 14, 245];
+    pub const ON_TERTIARY_CONTAINER: [u8; 4] = [253, 230, 138, 255];
 
-    pub const ERROR: [u8; 4] = [242, 132, 126, 255];
-    pub const ERROR_CONTAINER: [u8; 4] = [88, 34, 38, 240];
-    pub const ON_ERROR_CONTAINER: [u8; 4] = [255, 206, 202, 255];
+    pub const ERROR: [u8; 4] = [244, 63, 94, 255];           // #F43F5E Rose
+    pub const ERROR_CONTAINER: [u8; 4] = [72, 22, 32, 245];
+    pub const ON_ERROR_CONTAINER: [u8; 4] = [254, 205, 211, 255];
 
-    pub const TEXT_PRIMARY: [u8; 4] = [236, 241, 249, 255];
-    pub const TEXT_SECONDARY: [u8; 4] = [164, 176, 198, 255];
-    pub const TEXT_MUTED: [u8; 4] = [115, 127, 150, 255];
+    pub const TEXT_PRIMARY: [u8; 4] = [240, 246, 252, 255];  // #F0F6FC
+    pub const TEXT_SECONDARY: [u8; 4] = [155, 168, 188, 255];// #9BA8BC
+    pub const TEXT_MUTED: [u8; 4] = [104, 117, 136, 255];    // #687588
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FontStyle {
-    Title,    // 20px SemiBold
-    Subtitle, // 16px SemiBold
-    Body,     // 15px Regular
+    Hero,     // 24px Bold
+    Title,    // 19px SemiBold
+    Subtitle, // 15px SemiBold
+    Body,     // 14px Regular
     Label,    // 13px SemiBold
     Caption,  // 12px Regular
 }
 
 impl FontStyle {
-    const ALL: [FontStyle; 5] = [
+    const ALL: [FontStyle; 6] = [
+        FontStyle::Hero,
         FontStyle::Title,
         FontStyle::Subtitle,
         FontStyle::Body,
@@ -136,9 +138,10 @@ impl FontStyle {
 
     fn spec(self) -> (i32, i32) {
         match self {
-            FontStyle::Title => (20, 600),
-            FontStyle::Subtitle => (16, 600),
-            FontStyle::Body => (15, 400),
+            FontStyle::Hero => (24, 700),
+            FontStyle::Title => (19, 600),
+            FontStyle::Subtitle => (15, 600),
+            FontStyle::Body => (14, 400),
             FontStyle::Label => (13, 600),
             FontStyle::Caption => (12, 400),
         }
@@ -163,7 +166,7 @@ struct GlyphInfo {
 
 struct FontAtlas {
     tex_id: c_uint,
-    styles: HashMap<FontStyle, (f32, [GlyphInfo; 96])>, // (line_h, ASCII 32..=127)
+    styles: HashMap<FontStyle, (f32, HashMap<char, GlyphInfo>)>,
 }
 
 struct GlApi {
@@ -215,7 +218,7 @@ unsafe fn build_gdi_font_atlas(
     tex_image_2d: GlTexImage2DFn,
     pixel_store_i: GlPixelStoreiFn,
 ) -> Option<FontAtlas> {
-    const ATLAS_W: usize = 1024;
+    const ATLAS_W: usize = 2048;
     const ATLAS_H: usize = 1024;
 
     let hdc = CreateCompatibleDC(std::ptr::null_mut());
@@ -270,6 +273,10 @@ unsafe fn build_gdi_font_atlas(
     SetTextColor(hdc, 0x00FF_FFFF);
 
     let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let mut glyph_chars: Vec<char> = (32u8..=126u8).map(|b| b as char).collect();
+    for extra in ['•', '·', '—', '–', '→', '←', '↑', '↓', 'Δ', '∞', '×', '±', '°', '✓'] {
+        glyph_chars.push(extra);
+    }
 
     let mut cur_x: usize = 2;
     let mut cur_y: usize = 2;
@@ -301,25 +308,14 @@ unsafe fn build_gdi_font_atlas(
         let mut tm: TEXTMETRICW = std::mem::zeroed();
         GetTextMetricsW(hdc, &mut tm);
         let font_h = (tm.tmHeight.max(px_h)) as usize;
+        let mut glyphs: HashMap<char, GlyphInfo> = HashMap::with_capacity(glyph_chars.len());
 
-        let empty_glyph = GlyphInfo {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 0.0,
-            v1: 0.0,
-            w: 0.0,
-            h: font_h as f32,
-            x_off: 0.0,
-            advance: (px_h as f32) * 0.35,
-        };
-        let mut glyphs = [empty_glyph; 96];
-
-        for code in 32u16..=126u16 {
-            let ch = [code];
+        for &ch_val in &glyph_chars {
+            let ch = [ch_val as u16];
             let mut sz = SIZE { cx: 0, cy: 0 };
             GetTextExtentPoint32W(hdc, ch.as_ptr(), 1, &mut sz);
             let adv = sz.cx.max(1) as usize;
-            let draw_w = adv + 4; // 2px overhang guard on each side
+            let draw_w = adv + 4;
             let draw_h = font_h + 2;
 
             if cur_x + draw_w + 2 > ATLAS_W {
@@ -336,8 +332,7 @@ unsafe fn build_gdi_font_atlas(
             let gy = cur_y + 1;
             TextOutW(hdc, gx as i32, gy as i32, ch.as_ptr(), 1);
 
-            let idx = (code - 32) as usize;
-            glyphs[idx] = GlyphInfo {
+            glyphs.insert(ch_val, GlyphInfo {
                 u0: (cur_x as f32) / (ATLAS_W as f32),
                 v0: (cur_y as f32) / (ATLAS_H as f32),
                 u1: ((cur_x + draw_w) as f32) / (ATLAS_W as f32),
@@ -346,7 +341,7 @@ unsafe fn build_gdi_font_atlas(
                 h: draw_h as f32,
                 x_off: -2.0,
                 advance: adv as f32,
-            };
+            });
 
             cur_x += draw_w + 3;
         }
@@ -644,11 +639,12 @@ impl<'a> GlCanvas<'a> {
     pub fn text_width(&self, style: FontStyle, s: &str) -> f32 {
         if let Some(atlas) = &self.gl.atlas {
             if let Some((_, glyphs)) = atlas.styles.get(&style) {
+                let fallback = glyphs.get(&'?').copied();
                 let mut w = 0.0;
                 for ch in s.chars() {
-                    let code = ch as u32;
-                    let idx = if (32..=126).contains(&code) { code - 32 } else { b'?' as u32 - 32 };
-                    w += glyphs[idx as usize].advance;
+                    if let Some(g) = glyphs.get(&ch).or(fallback.as_ref()) {
+                        w += g.advance;
+                    }
                 }
                 return w;
             }
@@ -693,15 +689,12 @@ impl<'a> GlCanvas<'a> {
                 (self.gl.begin)(GL_QUADS);
                 let mut pen_x = x.round();
                 let pen_y = y.round();
+                let fallback = glyphs.get(&'?').copied();
                 for ch in s.chars() {
-                    let code = ch as u32;
-                    let idx = if (32..=126).contains(&code) {
-                        (code - 32) as usize
-                    } else {
-                        (b'?' - 32) as usize
+                    let Some(g) = glyphs.get(&ch).or(fallback.as_ref()) else {
+                        continue;
                     };
-                    let g = &glyphs[idx];
-                    if code != 32 {
+                    if ch != ' ' {
                         let gx = (pen_x + g.x_off).round();
                         let gy = pen_y;
                         (self.gl.tex_coord2f)(g.u0, g.v0);
@@ -1121,6 +1114,121 @@ impl<'a> GlCanvas<'a> {
         (self.gl.vertex2f)(x2 - nx, y2 - ny);
         (self.gl.vertex2f)(x1 - nx, y1 - ny);
         (self.gl.end)();
+    }
+
+    pub unsafe fn draw_section_header(&self, x: f32, y: f32, w: f32, label: &str) {
+        self.text(x, y, FontStyle::Caption, label, theme::TEXT_MUTED);
+        let lw = self.text_width(FontStyle::Caption, label);
+        let lx = x + lw + 10.0;
+        if x + w > lx + 8.0 {
+            self.rect(lx, y + 7.5, (x + w) - lx, 1.0, theme::OUTLINE_SUBTLE);
+        }
+    }
+
+    pub unsafe fn draw_benchmark_bar(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        cur: i32,
+        peak: i32,
+        max_bench: i32,
+        col: [u8; 4],
+    ) {
+        let mb = max_bench.max(1) as f32;
+        self.text(x, y, FontStyle::Caption, label, theme::TEXT_SECONDARY);
+        let val_s = if peak > cur {
+            format!("{} → {} / {}%", cur, peak, max_bench)
+        } else {
+            format!("{} / {}%", cur, max_bench)
+        };
+        let vw = self.text_width(FontStyle::Caption, &val_s);
+        self.text(x + w - vw, y, FontStyle::Caption, &val_s, col);
+        let ty = y + 18.0;
+        self.rounded_rect(x, ty, w, 7.0, 3.5, theme::SURFACE_HIGH);
+        let pw = ((peak.clamp(0, max_bench) as f32) / mb) * w;
+        self.rounded_rect(x, ty, pw, 7.0, 3.5, [col[0], col[1], col[2], 90]);
+        let cw = ((cur.clamp(0, max_bench) as f32) / mb) * w;
+        self.rounded_rect(x, ty, cw, 7.0, 3.5, col);
+    }
+
+    pub unsafe fn draw_kpi_card(&self, x: f32, y: f32, w: f32, h: f32, label: &str, val: &str, col: [u8; 4]) {
+        self.rounded_rect(x, y, w, h, 10.0, theme::SURFACE_CARD);
+        self.rounded_outline(x, y, w, h, 10.0, 1.0, theme::OUTLINE_SUBTLE);
+        self.rounded_rect(x + 12.0, y + 12.0, 3.0, h - 24.0, 1.5, col);
+        self.text(x + 22.0, y + 10.0, FontStyle::Caption, label, theme::TEXT_MUTED);
+        self.text(x + 22.0, y + 26.0, FontStyle::Hero, val, col);
+    }
+
+    pub unsafe fn draw_radar_hex(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        labels: &[&str; 6],
+        cur_vals: &[f32; 6],
+        peak_vals: &[f32; 6],
+        col_cur: [u8; 4],
+        col_peak: [u8; 4],
+    ) {
+        let ang = |i: usize| -> f32 { -FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 6.0) };
+        // Concentric grid rings
+        for ring in [0.33f32, 0.66, 1.0] {
+            let r = radius * ring;
+            for i in 0..6 {
+                let a0 = ang(i);
+                let a1 = ang((i + 1) % 6);
+                self.draw_line(
+                    cx + a0.cos() * r, cy + a0.sin() * r,
+                    cx + a1.cos() * r, cy + a1.sin() * r,
+                    1.0, theme::OUTLINE_SUBTLE,
+                );
+            }
+        }
+        // Spokes & labels
+        for i in 0..6 {
+            let a = ang(i);
+            self.draw_line(cx, cy, cx + a.cos() * radius, cy + a.sin() * radius, 1.0, theme::OUTLINE_SUBTLE);
+            let lx = cx + a.cos() * (radius + 20.0);
+            let ly = cy + a.sin() * (radius + 16.0);
+            let tw = self.text_width(FontStyle::Caption, labels[i]);
+            self.text(lx - tw * 0.5, ly - 6.0, FontStyle::Caption, labels[i], theme::TEXT_SECONDARY);
+        }
+        // Peak polygon (translucent fill + outline)
+        (self.gl.color4ub)(col_peak[0], col_peak[1], col_peak[2], 42);
+        (self.gl.begin)(GL_TRIANGLE_FAN);
+        (self.gl.vertex2f)(cx, cy);
+        for i in 0..=6 {
+            let idx = i % 6;
+            let a = ang(idx);
+            let r = radius * peak_vals[idx].clamp(0.05, 1.0);
+            (self.gl.vertex2f)(cx + a.cos() * r, cy + a.sin() * r);
+        }
+        (self.gl.end)();
+        // Current polygon
+        (self.gl.color4ub)(col_cur[0], col_cur[1], col_cur[2], 78);
+        (self.gl.begin)(GL_TRIANGLE_FAN);
+        (self.gl.vertex2f)(cx, cy);
+        for i in 0..=6 {
+            let idx = i % 6;
+            let a = ang(idx);
+            let r = radius * cur_vals[idx].clamp(0.05, 1.0);
+            (self.gl.vertex2f)(cx + a.cos() * r, cy + a.sin() * r);
+        }
+        (self.gl.end)();
+        for i in 0..6 {
+            let a0 = ang(i);
+            let a1 = ang((i + 1) % 6);
+            let r0 = radius * cur_vals[i].clamp(0.05, 1.0);
+            let r1 = radius * cur_vals[(i + 1) % 6].clamp(0.05, 1.0);
+            self.draw_line(
+                cx + a0.cos() * r0, cy + a0.sin() * r0,
+                cx + a1.cos() * r1, cy + a1.sin() * r1,
+                1.8, col_cur,
+            );
+            self.circle(cx + a0.cos() * r0, cy + a0.sin() * r0, 2.8, col_cur);
+        }
     }
 }
 
