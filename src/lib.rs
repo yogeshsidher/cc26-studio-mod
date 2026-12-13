@@ -10,6 +10,7 @@
 //!   5. Match & Pitch — Force Sunny/No Rain, Live Pitch Bounce & Spin, Boundary Size
 //!   6. Bulk Actions  — Batch overhaul across all loaded players
 
+mod diag;
 mod forwards;
 mod gl_ui;
 mod logger;
@@ -1131,6 +1132,8 @@ unsafe fn install_game_hooks() {
         return;
     }
     let _ = EXE_BASE.set(exe_base);
+    diag::install_crash_handler();
+    diag::log_line(&format!("install_game_hooks exe_base=0x{:X}", exe_base));
     let seed = (exe_base as u64) ^ 0xA5A5_5A5A_1357_2468;
     RNG_STATE.store(seed, Ordering::Relaxed);
 
@@ -2891,6 +2894,7 @@ pub unsafe extern "C" fn SDL_PollEvent(event: *mut [u8; 56]) -> c_int {
                     ui.search_focused = false;
                     ui.dragging_menu = false;
                     ui.active_slider = 0;
+                    diag::log_line(&format!("F2 toggled menu_open={}", ui.menu_open));
                 }
                 continue;
             }

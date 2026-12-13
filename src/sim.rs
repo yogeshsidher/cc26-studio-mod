@@ -86,26 +86,9 @@ struct MemoryBasicInfo {
     type_: u32,
 }
 
-#[repr(C)]
-struct ExceptionRecord {
-    exception_code: u32,
-    exception_flags: u32,
-    exception_record: *mut ExceptionRecord,
-    exception_address: *mut c_void,
-    number_parameters: u32,
-    exception_information: [usize; 15],
-}
-
-#[repr(C)]
-struct ExceptionPointers {
-    exception_record: *mut ExceptionRecord,
-    context_record: *mut c_void,
-}
-
 #[link(name = "kernel32")]
 extern "system" {
     fn VirtualQuery(lpaddress: *const c_void, lpbuffer: *mut MemoryBasicInfo, dwlength: usize) -> usize;
-    fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut c_void;
 }
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -136,7 +119,6 @@ static TRAMP_COACH_CHECK: OnceLock<CoachCheckFn> = OnceLock::new();
 static TRAMP_SHOW_YESNO_POPUP: OnceLock<ShowYesNoPopupFn> = OnceLock::new();
 static TRAMP_SHOW_OK_POPUP: OnceLock<ShowOkPopupFn> = OnceLock::new();
 static SDL_GET_TICKS_FN: OnceLock<Option<SdlGetTicksFn>> = OnceLock::new();
-static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 pub static SIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static SIM_AI_MY_TEAM: AtomicBool = AtomicBool::new(true);
@@ -156,6 +138,17 @@ static LAST_BREADCRUMB_YEAR: AtomicI32 = AtomicI32::new(2026);
 static LAST_BREADCRUMB_DAY: AtomicI32 = AtomicI32::new(0);
 static LAST_BREADCRUMB_SCR: AtomicU32 = AtomicU32::new(0);
 static LAST_BREADCRUMB_OP: AtomicU32 = AtomicU32::new(0);
+
+pub fn get_crash_context() -> String {
+    format!(
+        "sim_active={} op={} scr=0x{:08X} year={} day={}",
+        SIM_ACTIVE.load(Ordering::Relaxed),
+        LAST_BREADCRUMB_OP.load(Ordering::Relaxed),
+        LAST_BREADCRUMB_SCR.load(Ordering::Relaxed),
+        LAST_BREADCRUMB_YEAR.load(Ordering::Relaxed),
+        LAST_BREADCRUMB_DAY.load(Ordering::Relaxed),
+    )
+}
 
 #[derive(Clone, Default)]
 pub struct SimSnapshot {
@@ -188,51 +181,6 @@ struct SimRuntime {
 }
 
 static SIM_RT: Mutex<Option<SimRuntime>> = Mutex::new(None);
-
-unsafe extern "system" fn crash_veh_handler(info: *mut ExceptionPointers) -> i32 {
-    if info.is_null() {
-        return 0;
-    }
-    let rec = (*info).exception_record;
-    if rec.is_null() {
-        return 0;
-    }
-    let code = (*rec).exception_code;
-    if code == 0xC000_0005 || code == 0xC000_0094 || code == 0xC000_001D || code == 0xC000_00FD {
-        let addr = (*rec).exception_address as usize;
-        let base = crate::exe_base();
-        let rva = if base != 0 && addr >= base && addr < base + 0x0200_0000 {
-            addr - base
-        } else {
-            0
-        };
-        let access_info = if code == 0xC000_0005 && (*rec).number_parameters >= 2 {
-            format!(
-                "op={} target=0x{:X}",
-                (*rec).exception_information[0],
-                (*rec).exception_information[1]
-            )
-        } else {
-            String::new()
-        };
-        let log_dir = std::path::Path::new("cc26_logs");
-        let _ = std::fs::create_dir_all(log_dir);
-        let msg = format!(
-            "code=0x{:08X} rip=0x{:X} exe_rva=0x{:X} {} sim_active={} op={} scr=0x{:08X} year={} day={}\n",
-            code,
-            addr,
-            rva,
-            access_info,
-            SIM_ACTIVE.load(Ordering::Relaxed),
-            LAST_BREADCRUMB_OP.load(Ordering::Relaxed),
-            LAST_BREADCRUMB_SCR.load(Ordering::Relaxed),
-            LAST_BREADCRUMB_YEAR.load(Ordering::Relaxed),
-            LAST_BREADCRUMB_DAY.load(Ordering::Relaxed),
-        );
-        let _ = std::fs::write(log_dir.join("last_crash.txt"), msg);
-    }
-    0
-}
 
 fn init_hashes(map: &mut HashMap<u32, &'static str>, base: usize) {
     if !map.is_empty() || base == 0 {
@@ -279,9 +227,6 @@ pub unsafe fn install_hooks(
     install_yn: unsafe fn(usize, *const (), &OnceLock<ShowYesNoPopupFn>),
     install_ok: unsafe fn(usize, *const (), &OnceLock<ShowOkPopupFn>),
 ) {
-    if !VEH_INSTALLED.swap(true, Ordering::SeqCst) {
-        let _ = AddVectoredExceptionHandler(1, crash_veh_handler);
-    }
     install_fn(exe_base + (VA_AI_CONTRACTS - IMAGE_BASE), hk_ai_contracts as *const (), &TRAMP_AI_CONTRACTS);
     install_eng(exe_base + (VA_AI_CONTRACTS_ENG - IMAGE_BASE), hk_ai_contracts_eng as *const (), &TRAMP_AI_CONTRACTS_ENG);
     install_bid(exe_base + (VA_AI_BID_ROUND - IMAGE_BASE), hk_ai_bid_round as *const (), &TRAMP_AI_BID_ROUND);
