@@ -5,51 +5,11 @@
 //! selection, match simulation, coaching/physio, and season rollovers), then
 //! restores player captaincy when the target year arrives or simulation stops.
 
-use crate::logger;
+use crate::{logger, resolver};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-
-const IMAGE_BASE: usize = 0x14000_0000;
-
-const VA_APP_STATE: usize = 0x14070_68B0;
-const VA_MAIN_WND: usize = 0x14070_6B30;
-const VA_UI_BASE_TAG: usize = 0x14070_67E4;
-const VA_SCREEN_MGR_GLOB: usize = 0x1408A_FED8;
-
-const VA_STR_HASH: usize = 0x14038_5F80;
-const VA_UI_FIND_CTRL_NAME: usize = 0x1400C_0310;
-const VA_UI_FIND_CTRL_HASH: usize = 0x1400C_03B0;
-const VA_DISPATCH_ACTION: usize = 0x1403D_0370;
-
-const VA_SHOW_OK_POPUP: usize = 0x1400C_0F40;
-const VA_SHOW_YESNO_POPUP: usize = 0x1400C_1690;
-
-// Native AI engine hooks & functions
-const VA_AI_CONTRACTS: usize = 0x14026_3670;
-const VA_AI_CONTRACTS_ENG: usize = 0x14025_F810;
-const VA_AI_BID_ROUND: usize = 0x14025_FAA0;
-const VA_IS_HUMAN_TEAM: usize = 0x14024_E080;
-const VA_COACH_CHECK: usize = 0x14024_BCB0;
-const VA_AI_COACH_TEAM: usize = 0x1402A_11A0;
-const VA_AI_SKIP_NEXT_MATCH: usize = 0x14024_9DA0;
-const VA_IS_MATCH_TODAY: usize = 0x14023_0CF0;
-const VA_TEAM_AI_SELECT_XI: usize = 0x1402B_D110;
-const VA_MAKE_XI_MODE: usize = 0x14034_6080;
-
-// Screen advance handlers
-const VA_HOME_CONTINUE: usize = 0x14013_DDE0;
-const VA_HOME_CLOSE_NEW_SEASON: usize = 0x14013_DC60;
-const VA_TEAM_SEL_SKIP_MATCH: usize = 0x1401A_8300;
-const VA_MATCH_CONTINUE: usize = 0x14015_82A0;
-const VA_MATCH_SUMMARY_CONTINUE: usize = 0x14016_5100;
-const VA_TEST_SEL_AI_DONE: usize = 0x14017_E0D0;
-const VA_TEST_SEL_CONTINUE: usize = 0x14017_D8D0;
-const VA_TRANSFERS_FINISH_RENEW: usize = 0x1401B_1E20;
-const VA_TRANSFERS_ADVANCE: usize = 0x1401B_40D0;
-const VA_COACH_PHYSIO_CONTINUE: usize = 0x1400E_7050;
-const VA_SEASON_END_CONTINUE: usize = 0x1401A_24D0;
 
 type StrHashFn = unsafe extern "C" fn(*const c_char) -> u32;
 type FindCtrlNameFn = unsafe extern "C" fn(usize, *const c_char) -> usize;
@@ -261,17 +221,20 @@ fn init_hashes(map: &mut HashMap<u32, &'static str>, base: usize) {
         "doWorldCup",
     ];
     unsafe {
-        let hash_fn: StrHashFn = std::mem::transmute(base + (VA_STR_HASH - IMAGE_BASE));
-        for &n in &names {
-            if let Ok(cs) = CString::new(n) {
-                map.insert(hash_fn(cs.as_ptr()), n);
+        let addr = resolver::addrs().str_hash;
+        if addr > 0x10000 {
+            let hash_fn: StrHashFn = std::mem::transmute(addr);
+            for &n in &names {
+                if let Ok(cs) = CString::new(n) {
+                    map.insert(hash_fn(cs.as_ptr()), n);
+                }
             }
         }
     }
 }
 
 pub unsafe fn install_hooks(
-    exe_base: usize,
+    _exe_base: usize,
     install_fn: unsafe fn(usize, *const (), &OnceLock<AiContractsFn>),
     install_eng: unsafe fn(usize, *const (), &OnceLock<AiContractsEngFn>),
     install_bid: unsafe fn(usize, *const (), &OnceLock<AiBidRoundFn>),
@@ -283,13 +246,14 @@ pub unsafe fn install_hooks(
     if !VEH_INSTALLED.swap(true, Ordering::SeqCst) {
         let _ = AddVectoredExceptionHandler(1, crash_veh_handler);
     }
-    install_fn(exe_base + (VA_AI_CONTRACTS - IMAGE_BASE), hk_ai_contracts as *const (), &TRAMP_AI_CONTRACTS);
-    install_eng(exe_base + (VA_AI_CONTRACTS_ENG - IMAGE_BASE), hk_ai_contracts_eng as *const (), &TRAMP_AI_CONTRACTS_ENG);
-    install_bid(exe_base + (VA_AI_BID_ROUND - IMAGE_BASE), hk_ai_bid_round as *const (), &TRAMP_AI_BID_ROUND);
-    install_human(exe_base + (VA_IS_HUMAN_TEAM - IMAGE_BASE), hk_is_human_team as *const (), &TRAMP_IS_HUMAN_TEAM);
-    install_coach(exe_base + (VA_COACH_CHECK - IMAGE_BASE), hk_coach_check as *const (), &TRAMP_COACH_CHECK);
-    install_yn(exe_base + (VA_SHOW_YESNO_POPUP - IMAGE_BASE), hk_show_yesno_popup as *const (), &TRAMP_SHOW_YESNO_POPUP);
-    install_ok(exe_base + (VA_SHOW_OK_POPUP - IMAGE_BASE), hk_show_ok_popup as *const (), &TRAMP_SHOW_OK_POPUP);
+    let r = resolver::addrs();
+    install_fn(r.ai_contracts, hk_ai_contracts as *const (), &TRAMP_AI_CONTRACTS);
+    install_eng(r.ai_contracts_eng, hk_ai_contracts_eng as *const (), &TRAMP_AI_CONTRACTS_ENG);
+    install_bid(r.ai_bid_round, hk_ai_bid_round as *const (), &TRAMP_AI_BID_ROUND);
+    install_human(r.is_human_team, hk_is_human_team as *const (), &TRAMP_IS_HUMAN_TEAM);
+    install_coach(r.coach_check, hk_coach_check as *const (), &TRAMP_COACH_CHECK);
+    install_yn(r.show_yesno_popup, hk_show_yesno_popup as *const (), &TRAMP_SHOW_YESNO_POPUP);
+    install_ok(r.show_ok_popup, hk_show_ok_popup as *const (), &TRAMP_SHOW_OK_POPUP);
 }
 
 #[inline]
@@ -423,7 +387,12 @@ unsafe extern "C" fn hk_coach_check(cgame: usize) -> u8 {
                         let style = crate::MOD_TRAINING_STYLE.load(Ordering::Relaxed);
                         let _ = crate::apply_auto_training(team, style);
                     } else {
-                        let app_state = *((base + (VA_APP_STATE - IMAGE_BASE)) as *const usize);
+                        let r = resolver::addrs();
+                        let app_state = if is_readable(r.app_state, 8) {
+                            *(r.app_state as *const usize)
+                        } else {
+                            0
+                        };
                         let venue = if is_readable(app_state, 0x6A0) {
                             let s2 = *((app_state + 0x698) as *const usize);
                             if is_readable(s2, 0x39D0) {
@@ -434,8 +403,10 @@ unsafe extern "C" fn hk_coach_check(cgame: usize) -> u8 {
                         } else {
                             0
                         };
-                        let ai_coach: AiCoachTeamFn = std::mem::transmute(base + (VA_AI_COACH_TEAM - IMAGE_BASE));
-                        ai_coach(team, venue);
+                        if r.ai_coach_team > 0x10000 {
+                            let ai_coach: AiCoachTeamFn = std::mem::transmute(r.ai_coach_team);
+                            ai_coach(team, venue);
+                        }
                     }
                 }
             }
@@ -500,17 +471,19 @@ unsafe extern "C" fn hk_show_ok_popup(
     }
 }
 
-unsafe fn str_hash(base: usize, s: &str) -> u32 {
-    if base == 0 {
+unsafe fn str_hash(_base: usize, s: &str) -> u32 {
+    let addr = resolver::addrs().str_hash;
+    if addr <= 0x10000 {
         return 0;
     }
     let Ok(cs) = CString::new(s) else { return 0; };
-    let f: StrHashFn = std::mem::transmute(base + (VA_STR_HASH - IMAGE_BASE));
+    let f: StrHashFn = std::mem::transmute(addr);
     f(cs.as_ptr())
 }
 
 unsafe fn dispatch_target_action(base: usize, target: usize, action: &str) -> bool {
-    if base == 0 || !is_readable(target, 0x10) {
+    let addr = resolver::addrs().dispatch_action;
+    if addr <= 0x10000 || !is_readable(target, 0x10) {
         return false;
     }
     let h = str_hash(base, action);
@@ -518,13 +491,13 @@ unsafe fn dispatch_target_action(base: usize, target: usize, action: &str) -> bo
         return false;
     }
     let act = [h, 0u32];
-    let f: DispatchActionFn = std::mem::transmute(base + (VA_DISPATCH_ACTION - IMAGE_BASE));
+    let f: DispatchActionFn = std::mem::transmute(addr);
     f(target, act.as_ptr(), 0, 0);
     true
 }
 
-unsafe fn get_cgame_and_sched(base: usize) -> (usize, usize, i32, i32) {
-    let slot = base + (VA_APP_STATE - IMAGE_BASE);
+unsafe fn get_cgame_and_sched(_base: usize) -> (usize, usize, i32, i32) {
+    let slot = resolver::addrs().app_state;
     if !is_readable(slot, 8) {
         return (0, 0, 2026, 1);
     }
@@ -545,8 +518,8 @@ unsafe fn get_cgame_and_sched(base: usize) -> (usize, usize, i32, i32) {
     (cgame, sched, if year > 1900 { year } else { 2026 }, day.max(0))
 }
 
-unsafe fn get_top_wnd(base: usize) -> usize {
-    let slot = base + (VA_MAIN_WND - IMAGE_BASE);
+unsafe fn get_top_wnd(_base: usize) -> usize {
+    let slot = resolver::addrs().main_wnd;
     if !is_readable(slot, 8) {
         return 0;
     }
@@ -571,21 +544,22 @@ unsafe fn get_top_wnd(base: usize) -> usize {
 }
 
 unsafe fn find_active_popup_ctrl(base: usize, top_wnd: usize) -> Option<(usize, &'static str)> {
-    if base == 0 || !is_readable(top_wnd, 0xB0) {
+    let r = resolver::addrs();
+    if r.ui_base_tag <= 0x10000 || r.ui_find_ctrl_hash <= 0x10000 || !is_readable(top_wnd, 0xB0) {
         return None;
     }
-    let tag_slot = base + (VA_UI_BASE_TAG - IMAGE_BASE);
+    let tag_slot = r.ui_base_tag;
     if !is_readable(tag_slot, 4) {
         return None;
     }
     let ui_base_tag = *(tag_slot as *const u32);
-    let find_hash: FindCtrlHashFn = std::mem::transmute(base + (VA_UI_FIND_CTRL_HASH - IMAGE_BASE));
+    let find_hash: FindCtrlHashFn = std::mem::transmute(r.ui_find_ctrl_hash);
     let base_menu = find_hash(top_wnd, ui_base_tag);
     if !is_readable(base_menu, 0xD70) {
         return None;
     }
 
-    let glob_slot = base + (VA_SCREEN_MGR_GLOB - IMAGE_BASE);
+    let glob_slot = r.screen_mgr_glob;
     let glob = if is_readable(glob_slot, 8) {
         *(glob_slot as *const usize)
     } else {
@@ -921,11 +895,14 @@ pub unsafe fn tick_ai_sim() {
     }
 
     // 3. Native Game-AI Engine Step
+    let r = resolver::addrs();
     let step_wait = if scr_hash == h_main {
         if is_readable(top_wnd, 0xE8) && *((top_wnd + 0xE4) as *const i32) != 0 {
             LAST_BREADCRUMB_OP.store(2, Ordering::Relaxed);
-            let close_ns: VoidWndFn = std::mem::transmute(base + (VA_HOME_CLOSE_NEW_SEASON - IMAGE_BASE));
-            close_ns(top_wnd);
+            if r.home_close_new_season > 0x10000 {
+                let close_ns: VoidWndFn = std::mem::transmute(r.home_close_new_season);
+                close_ns(top_wnd);
+            }
             auto_train_all_my_teams_once(cgame, cur_year);
         } else {
             auto_train_all_my_teams_once(cgame, cur_year);
@@ -935,32 +912,39 @@ pub unsafe fn tick_ai_sim() {
             } else {
                 0
             };
-            let is_today_fn: IsMatchTodayFn = std::mem::transmute(base + (VA_IS_MATCH_TODAY - IMAGE_BASE));
             let is_match_day = SIM_AI_MY_TEAM.load(Ordering::Relaxed)
                 && (mode == 1 || mode == 6)
                 && is_readable(next_m, 0x70)
-                && is_today_fn(sched, next_m) != 0;
+                && r.is_match_today > 0x10000
+                && {
+                    let is_today_fn: IsMatchTodayFn = std::mem::transmute(r.is_match_today);
+                    is_today_fn(sched, next_m) != 0
+                };
 
             if is_match_day {
                 // Let Cricket Captain's own native AI engine pick both teams' XIs & simulate
                 // the match directly without stopping on TeamSelection / MatchScreen UI!
                 LAST_BREADCRUMB_OP.store(20, Ordering::Relaxed);
-                let skip_engine: VoidWndFn = std::mem::transmute(base + (VA_AI_SKIP_NEXT_MATCH - IMAGE_BASE));
-                skip_engine(cgame);
+                if r.ai_skip_next_match > 0x10000 {
+                    let skip_engine: VoidWndFn = std::mem::transmute(r.ai_skip_next_match);
+                    skip_engine(cgame);
+                }
                 SIM_MATCHES_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 if crate::MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
                     let _ = logger::scan_and_log_all(crate::MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed));
                 }
             } else {
                 LAST_BREADCRUMB_OP.store(3, Ordering::Relaxed);
-                let home_cont: VoidWndFn = std::mem::transmute(base + (VA_HOME_CONTINUE - IMAGE_BASE));
-                home_cont(top_wnd);
+                if r.home_continue > 0x10000 {
+                    let home_cont: VoidWndFn = std::mem::transmute(r.home_continue);
+                    home_cont(top_wnd);
+                }
             }
         }
         delay.max(1)
     } else if scr_hash == str_hash(base, "doPlayerAverages") {
         // If user started Sim while stuck on Test/Tour Squad Selection ("too many players"),
-        // use the game's own AI squad auto-picker (FUN_14017e0d0) to fix size & return Home!
+        // use the game's own AI squad auto-picker to fix size & return Home!
         let sel_team = if is_readable(top_wnd, 0x3C0) {
             *((top_wnd + 0x3A0) as *const usize)
         } else {
@@ -974,12 +958,16 @@ pub unsafe fn tick_ai_sim() {
         if is_readable(sel_team, 0x40) && req_count > 0 {
             if SIM_AI_MY_TEAM.load(Ordering::Relaxed) {
                 LAST_BREADCRUMB_OP.store(21, Ordering::Relaxed);
-                let ai_pick_exit: VoidWndFn = std::mem::transmute(base + (VA_TEST_SEL_AI_DONE - IMAGE_BASE));
-                ai_pick_exit(top_wnd);
+                if r.test_sel_ai_done > 0x10000 {
+                    let ai_pick_exit: VoidWndFn = std::mem::transmute(r.test_sel_ai_done);
+                    ai_pick_exit(top_wnd);
+                }
             } else {
                 LAST_BREADCRUMB_OP.store(14, Ordering::Relaxed);
-                let cont: VoidWndFn = std::mem::transmute(base + (VA_TEST_SEL_CONTINUE - IMAGE_BASE));
-                cont(top_wnd);
+                if r.test_sel_continue > 0x10000 {
+                    let cont: VoidWndFn = std::mem::transmute(r.test_sel_continue);
+                    cont(top_wnd);
+                }
             }
         } else {
             LAST_BREADCRUMB_OP.store(14, Ordering::Relaxed);
@@ -998,19 +986,21 @@ pub unsafe fn tick_ai_sim() {
             let match_info = *((top_wnd + 0x268) as *const usize);
             if is_readable(team, 0x40) && is_readable(match_info, 0x70) {
                 let squad_n = *((team + 0x30) as *const i32);
-                if squad_n >= 11 {
+                if squad_n >= 11 && r.make_xi_mode > 0x10000 && r.team_ai_select_xi > 0x10000 {
                     let mut mode_buf = [0u32; 4];
-                    let make_mode: MakeXiModeFn = std::mem::transmute(base + (VA_MAKE_XI_MODE - IMAGE_BASE));
+                    let make_mode: MakeXiModeFn = std::mem::transmute(r.make_xi_mode);
                     make_mode(mode_buf.as_mut_ptr(), 3);
-                    let sel_xi: AiSelectXiFn = std::mem::transmute(base + (VA_TEAM_AI_SELECT_XI - IMAGE_BASE));
+                    let sel_xi: AiSelectXiFn = std::mem::transmute(r.team_ai_select_xi);
                     sel_xi(team, match_info + 0x68, 11, 0, mode_buf.as_mut_ptr(), 0, 0, 0);
                 }
             }
             SIM_AI_XI_PICKED_WND.store(top_wnd as u64, Ordering::Relaxed);
         }
         LAST_BREADCRUMB_OP.store(5, Ordering::Relaxed);
-        let skip_fn: SkipMatchFn = std::mem::transmute(base + (VA_TEAM_SEL_SKIP_MATCH - IMAGE_BASE));
-        skip_fn(top_wnd, 1);
+        if r.team_sel_skip_match > 0x10000 {
+            let skip_fn: SkipMatchFn = std::mem::transmute(r.team_sel_skip_match);
+            skip_fn(top_wnd, 1);
+        }
         SIM_MATCHES_SKIPPED.fetch_add(1, Ordering::Relaxed);
         delay + 4
     } else if scr_hash == str_hash(base, "doMatchScreen") {
@@ -1018,13 +1008,19 @@ pub unsafe fn tick_ai_sim() {
         if is_readable(top_wnd, 0x868) {
             *((top_wnd + 0x864) as *mut i32) = 0;
         }
-        let cont: VoidWndFn = std::mem::transmute(base + (VA_MATCH_CONTINUE - IMAGE_BASE));
-        cont(top_wnd);
+        if r.match_continue > 0x10000 {
+            let cont: VoidWndFn = std::mem::transmute(r.match_continue);
+            cont(top_wnd);
+        }
         delay + 4
     } else if scr_hash == str_hash(base, "doTossScreen") {
         LAST_BREADCRUMB_OP.store(7, Ordering::Relaxed);
-        let find_name: FindCtrlNameFn = std::mem::transmute(base + (VA_UI_FIND_CTRL_NAME - IMAGE_BASE));
-        let ctrl = find_name(top_wnd, b"TossScreen\0".as_ptr() as *const c_char);
+        let ctrl = if r.ui_find_ctrl_name > 0x10000 {
+            let find_name: FindCtrlNameFn = std::mem::transmute(r.ui_find_ctrl_name);
+            find_name(top_wnd, b"TossScreen\0".as_ptr() as *const c_char)
+        } else {
+            0
+        };
         if is_readable(ctrl, 0x10) {
             let _ = dispatch_target_action(base, ctrl, "actionContinue");
         } else {
@@ -1036,8 +1032,10 @@ pub unsafe fn tick_ai_sim() {
         if crate::MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
             let _ = logger::scan_and_log_all(crate::MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed));
         }
-        let cont: VoidWndFn = std::mem::transmute(base + (VA_MATCH_SUMMARY_CONTINUE - IMAGE_BASE));
-        cont(top_wnd);
+        if r.match_summary_continue > 0x10000 {
+            let cont: VoidWndFn = std::mem::transmute(r.match_summary_continue);
+            cont(top_wnd);
+        }
         (delay + 4).max(16)
     } else if scr_hash == str_hash(base, "doTransfers") {
         if !is_readable(top_wnd, 0x4A0) {
@@ -1061,8 +1059,10 @@ pub unsafe fn tick_ai_sim() {
 
         if phase == 0 {
             LAST_BREADCRUMB_OP.store(9, Ordering::Relaxed);
-            let fin: TransfersFinishRenewFn = std::mem::transmute(base + (VA_TRANSFERS_FINISH_RENEW - IMAGE_BASE));
-            fin(top_wnd, 1);
+            if r.transfers_finish_renew > 0x10000 {
+                let fin: TransfersFinishRenewFn = std::mem::transmute(r.transfers_finish_renew);
+                fin(top_wnd, 1);
+            }
             delay + 6
         } else if round > 0 {
             LAST_BREADCRUMB_OP.store(10, Ordering::Relaxed);
@@ -1076,23 +1076,29 @@ pub unsafe fn tick_ai_sim() {
             6
         } else {
             LAST_BREADCRUMB_OP.store(11, Ordering::Relaxed);
-            let adv: VoidWndFn = std::mem::transmute(base + (VA_TRANSFERS_ADVANCE - IMAGE_BASE));
-            adv(top_wnd);
+            if r.transfers_advance > 0x10000 {
+                let adv: VoidWndFn = std::mem::transmute(r.transfers_advance);
+                adv(top_wnd);
+            }
             delay + 6
         }
     } else if scr_hash == str_hash(base, "doCoachAndPhysio") {
         LAST_BREADCRUMB_OP.store(12, Ordering::Relaxed);
         auto_train_all_my_teams_once(cgame, cur_year);
-        let cont: VoidWndFn = std::mem::transmute(base + (VA_COACH_PHYSIO_CONTINUE - IMAGE_BASE));
-        cont(top_wnd);
+        if r.coach_physio_continue > 0x10000 {
+            let cont: VoidWndFn = std::mem::transmute(r.coach_physio_continue);
+            cont(top_wnd);
+        }
         (delay + 4).max(16)
     } else if scr_hash == str_hash(base, "doSeasonEnd") {
         LAST_BREADCRUMB_OP.store(13, Ordering::Relaxed);
         if crate::MOD_LOGGER_ENABLED.load(Ordering::Relaxed) {
             let _ = logger::scan_and_log_all(crate::MOD_LOGGER_MY_ONLY.load(Ordering::Relaxed));
         }
-        let cont: VoidWndFn = std::mem::transmute(base + (VA_SEASON_END_CONTINUE - IMAGE_BASE));
-        cont(top_wnd);
+        if r.season_end_continue > 0x10000 {
+            let cont: VoidWndFn = std::mem::transmute(r.season_end_continue);
+            cont(top_wnd);
+        }
         (delay + 6).max(18)
     } else {
         LAST_BREADCRUMB_OP.store(15, Ordering::Relaxed);

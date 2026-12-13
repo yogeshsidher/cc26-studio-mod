@@ -15,6 +15,7 @@ mod forwards;
 mod gl_ui;
 mod logger;
 mod player;
+mod resolver;
 mod sim;
 mod ui;
 
@@ -26,80 +27,7 @@ use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-const IMAGE_BASE: usize = 0x14000_0000;
-
-// App & User Team global + Player hooks
-const VA_APP_STATE: usize = 0x14070_68B0;      // DAT_1407068b0
-const VA_GET_BAT_FORM: usize = 0x14029_2130;
-const VA_GET_BOWL_FORM: usize = 0x14025_9B40;
-const VA_PLAYER_FITNESS: usize = 0x14029_2C60;
-const VA_TROPHY_ADD: usize = 0x14001_2810;
-const VA_PLAYER_DTOR: usize = 0x14028_E810;
-const VA_PLAYER_SET_KEEPER: usize = 0x14029_1CA0;
-const VA_PROFILE_REFRESH: usize = 0x14018_8B40; // GPlayerProfile::FUN_140188b40
-const VA_PROFILE_STATS: usize = 0x14018_9840;   // GPlayerProfile::FUN_140189840
-const VA_PROFILE_DTOR: usize = 0x14018_21E0;    // GPlayerProfile::~GPlayerProfile
-const VA_PLAYER_EDITOR_REFRESH: usize = 0x14018_0B20;
-const VA_PLAYER_RETIRE_BASE: [usize; 6] = [
-    0x14029_5A40,
-    0x14029_5A90,
-    0x14029_5AE0,
-    0x14029_5B30,
-    0x14029_5B80,
-    0x14029_5BD0,
-];
-
-// Database & Team & Rules hooks
-const VA_DB_LOAD_ALL: usize = 0x14026_4E10;
-const VA_TEAM_GET_BUDGET_REM: usize = 0x1402D_5380;
-const VA_TEAM_ADD_PLAYER: usize = 0x1402B_B070;
-const VA_TEAM_GET_SQUAD_PLAYER: usize = 0x1402B_B150;
-const VA_TEAM_GET_COACH_OBJ: usize = 0x1402B_C260;
-const VA_TEAM_GET_FIELD_OBJ: usize = 0x1402B_C2D0;
-const VA_TEAM_GET_PHYSIO_OBJ: usize = 0x1402B_C340;
-const VA_COACH_SET_SESSIONS: usize = 0x14025_E820;
-const VA_COACH_ASSIGN_SESSION: usize = 0x14025_ED00; // CrCoach::assign(coach, player, mode, kind, chained, field_tech)
-const VA_TEAM_MAX_OVERSEAS_SQ: usize = 0x1402D_B950;
-const VA_TEAM_MAX_OVERSEAS_XI: usize = 0x1402D_BA50;
-const VA_TEAM_MAX_OVERSEAS_T20: usize = 0x1402D_BB50;
-const VA_PLAYER_MAX_WORTH: usize = 0x1402F_94B0;
-
-// Match, Toss & Lifecycle hooks
-const VA_MATCH_DATA_SETUP: usize = 0x14027_9210;
-const VA_COND_INIT: usize = 0x14033_D580;
-const VA_COND_COPY: usize = 0x14033_DD90;
-const VA_COND_DTOR: usize = 0x14033_E0A0;
-const VA_TOSS_SCREEN_FLIP: usize = 0x1401A_DF10; // GTossScreen::FUN_1401adf10
-const VA_COIN_ANIM: usize = 0x1400E_9800;        // GCoinTossCtrl::FUN_1400e9800
-const VA_SET_INJURY_BAN: usize = 0x14033_A950;   // FUN_14033a950(injury_ptr, type)
-const VA_DB_LOOKUP_PLAYER: usize = 0x14028_8F40; // CrPlayerDatabase::lookup
-
-// Selection / Domestic Player Table & Scout Engine hooks/evaluators
-const VA_PLIST_CTOR: usize = 0x14019_1050;       // GPlayersList::ctor(this, table_name, ...)
-const VA_PLIST_DTOR: usize = 0x14019_1810;       // GPlayersList::~GPlayersList
-const VA_PLIST_POPULATE: usize = 0x14019_1C90;   // GPlayersList::populate
-const VA_PLIST_PLACEHOLDERS: usize = 0x14019_4000; // GPlayersList::fill_placeholders (clears players)
-const VA_PLIST_ADD_ROW: usize = 0x14019_4B50;    // GPlayersList::add_player_row(this, player)
-const VA_STR_HASH: usize = 0x14038_5F80;         // FUN_140385f80(const char*) -> u32 key id
-const VA_PLAYER_AGE: usize = 0x14028_DA60;       // CrPlayer::age_years(player) -> i32
-const VA_PLAYER_CUR_BAT: usize = 0x14029_2190;   // CrPlayer::cur_bat_q12(player, &mut i32)
-const VA_PLAYER_PEAK_BAT: usize = 0x1402E_D6D0;  // CrPlayer::proj_bat_q12(player, &mut u32, age)
-const VA_PLAYER_CUR_BOWL: usize = 0x14025_8E70;  // CrPlayer::cur_bowl_q12(player, &mut i32)
-const VA_PLAYER_PEAK_BOWL: usize = 0x1402F_7740; // CrPlayer::proj_bowl_q12(player, &mut u32, age)
-const VA_TEAM_IS_CLUB: usize = 0x1402C_DEF0;     // FUN_1402cdef0(team) -> i32
-const VA_TEAM_IS_FRANCHISE: usize = 0x1402C_DF20;// FUN_1402cdf20(team) -> i32
-const VA_TEAM_COMP_ID: usize = 0x14030_1E30;     // FUN_140301e30(team) -> u32
-const VA_PLAYER_IS_OVS_COMP: usize = 0x14029_8630;// FUN_140298630(player, comp_id) -> i32
-const VA_PLAYER_ELIG_ID: usize = 0x14028_D290;   // FUN_14028d290(player) -> u16
-
-// Ball-by-ball simulation hooks & helpers
-const VA_SIM_BOWL_DELIVERY: usize = 0x1401D_C6F0;
-const VA_SIM_COMMIT_BALL: usize = 0x1401E_5C10;
-const VA_SIM_CHECK_WICKET: usize = 0x1401E_7210;
-const VA_SET_PITCH_LINE: usize = 0x14033_C540;
-const VA_SET_BALL_LEN: usize = 0x14033_B2B0;
-
-// SDL2 constants
+// SDL2 constants (game addresses are dynamically resolved at runtime in `resolver.rs`)
 const SDL_KEYDOWN: u32 = 0x300;
 const SDL_TEXTINPUT: u32 = 0x303;
 const SDL_MOUSEMOTION: u32 = 0x400;
@@ -280,10 +208,11 @@ fn roll_pct() -> u8 {
 
 pub(crate) unsafe fn get_my_teams() -> Vec<usize> {
     let mut out = Vec::new();
-    let Some(&base) = EXE_BASE.get() else {
+    let app_slot = resolver::addrs().app_state;
+    if app_slot <= 0x10000 {
         return out;
-    };
-    let app = *((base + (VA_APP_STATE - IMAGE_BASE)) as *const usize);
+    }
+    let app = *(app_slot as *const usize);
     if app < 0x10000 {
         return out;
     }
@@ -728,9 +657,9 @@ unsafe extern "C" fn hk_sim_check_wicket(sim: usize) -> i32 {
     *((ball + 0x8C) as *mut i32) = 0;
     let line = *((ball + 0x94) as *const i32);
     if !(1..=5).contains(&line) {
-        if let Some(&base) = EXE_BASE.get() {
-            let set_line: SetPitchLineFn =
-                std::mem::transmute(base + (VA_SET_PITCH_LINE - IMAGE_BASE));
+        let addr = resolver::addrs().set_pitch_line;
+        if addr > 0x10000 {
+            let set_line: SetPitchLineFn = std::mem::transmute(addr);
             set_line(ball + 0x90, 3);
         }
     }
@@ -756,17 +685,16 @@ unsafe extern "C" fn hk_sim_check_wicket(sim: usize) -> i32 {
 
     let is_3d = *((sim + 0x58) as *const i32) == 0 || *((sim + 0x5C) as *const i32) == 0;
     if is_3d {
-        if let Some(&base) = EXE_BASE.get() {
-            let set_line: SetPitchLineFn =
-                std::mem::transmute(base + (VA_SET_PITCH_LINE - IMAGE_BASE));
+        let r = resolver::addrs();
+        if r.set_pitch_line > 0x10000 {
+            let set_line: SetPitchLineFn = std::mem::transmute(r.set_pitch_line);
             set_line(ball + 0x90, 3);
-            let len_val = *((ball + 0xAC) as *const i32);
-            if !(1..=4).contains(&len_val) {
-                let set_len: SetBallLenFn =
-                    std::mem::transmute(base + (VA_SET_BALL_LEN - IMAGE_BASE));
-                let mut len: u32 = 3;
-                set_len(ball + 0xA8, &mut len);
-            }
+        }
+        let len_val = *((ball + 0xAC) as *const i32);
+        if !(1..=4).contains(&len_val) && r.set_ball_len > 0x10000 {
+            let set_len: SetBallLenFn = std::mem::transmute(r.set_ball_len);
+            let mut len: u32 = 3;
+            set_len(ball + 0xA8, &mut len);
         }
     }
 
@@ -799,9 +727,9 @@ unsafe extern "C" fn hk_toss_flip(toss_ptr: usize, do_flip: i8) {
             let called_side = *((toss_ptr + 0x178) as *const i8);
             let coin_ctrl = *((toss_ptr + 0x198) as *const usize);
             if coin_ctrl > 0x10000 {
-                if let Some(&base) = EXE_BASE.get() {
-                    let coin_anim: CoinAnimFn =
-                        std::mem::transmute(base + (VA_COIN_ANIM - IMAGE_BASE));
+                let addr = resolver::addrs().coin_anim;
+                if addr > 0x10000 {
+                    let coin_anim: CoinAnimFn = std::mem::transmute(addr);
                     coin_anim(coin_ctrl, called_side, 0x5DC);
                 }
             }
@@ -1054,9 +982,9 @@ unsafe fn apply_match_ball_rules(sim: usize) {
         *((ball + 0x8C) as *mut i32) = 0;
         let line = *((ball + 0x94) as *const i32);
         if !(1..=5).contains(&line) {
-            if let Some(&base) = EXE_BASE.get() {
-                let set_line: SetPitchLineFn =
-                    std::mem::transmute(base + (VA_SET_PITCH_LINE - IMAGE_BASE));
+            let addr = resolver::addrs().set_pitch_line;
+            if addr > 0x10000 {
+                let set_line: SetPitchLineFn = std::mem::transmute(addr);
                 set_line(ball + 0x90, 3);
             }
         }
@@ -1114,6 +1042,9 @@ unsafe extern "C" fn hk_sim_commit_ball(sim: usize, param_2: usize) {
 }
 
 unsafe fn install_one<F: Copy>(target: usize, hook: *const (), slot: &OnceLock<F>) {
+    if target <= 0x10000 {
+        return;
+    }
     match RawDetour::new(target as *const (), hook) {
         Ok(detour) => {
             let tramp: F = std::mem::transmute_copy(&detour.trampoline());
@@ -1141,40 +1072,41 @@ unsafe fn install_game_hooks() {
     }
     let _ = EXE_BASE.set(exe_base);
     diag::log_line(&format!("install_game_hooks: exe_base=0x{:X}", exe_base));
+    let r = resolver::resolve(exe_base);
     let seed = (exe_base as u64) ^ 0xA5A5_5A5A_1357_2468;
     RNG_STATE.store(seed, Ordering::Relaxed);
 
-    install_one(exe_base + (VA_GET_BAT_FORM - IMAGE_BASE), hk_get_bat_form as *const (), &TRAMP_BAT_FORM);
-    install_one(exe_base + (VA_GET_BOWL_FORM - IMAGE_BASE), hk_get_bowl_form as *const (), &TRAMP_BOWL_FORM);
-    install_one(exe_base + (VA_PLAYER_FITNESS - IMAGE_BASE), hk_get_fitness as *const (), &TRAMP_FITNESS);
-    install_one(exe_base + (VA_TROPHY_ADD - IMAGE_BASE), hk_trophy_add as *const (), &TRAMP_TROPHY_ADD);
-    install_one(exe_base + (VA_PLAYER_DTOR - IMAGE_BASE), hk_player_dtor as *const (), &TRAMP_PLAYER_DTOR);
-    install_one(exe_base + (VA_PROFILE_REFRESH - IMAGE_BASE), hk_profile_refresh as *const (), &TRAMP_PROFILE_REFRESH);
-    install_one(exe_base + (VA_PROFILE_STATS - IMAGE_BASE), hk_profile_stats as *const (), &TRAMP_PROFILE_STATS);
-    install_one(exe_base + (VA_PROFILE_DTOR - IMAGE_BASE), hk_profile_dtor as *const (), &TRAMP_PROFILE_DTOR);
-    install_one(exe_base + (VA_PLAYER_EDITOR_REFRESH - IMAGE_BASE), hk_player_editor_refresh as *const (), &TRAMP_PLAYER_EDITOR_REFRESH);
-    install_one(exe_base + (VA_DB_LOAD_ALL - IMAGE_BASE), hk_db_load_all as *const (), &TRAMP_DB_LOAD_ALL);
-    install_one(exe_base + (VA_TEAM_GET_BUDGET_REM - IMAGE_BASE), hk_get_budget_rem as *const (), &TRAMP_GET_BUDGET_REM);
-    install_one(exe_base + (VA_TEAM_MAX_OVERSEAS_SQ - IMAGE_BASE), hk_overseas_sq as *const (), &TRAMP_OVERSEAS_SQ);
-    install_one(exe_base + (VA_TEAM_MAX_OVERSEAS_XI - IMAGE_BASE), hk_overseas_xi as *const (), &TRAMP_OVERSEAS_XI);
-    install_one(exe_base + (VA_TEAM_MAX_OVERSEAS_T20 - IMAGE_BASE), hk_overseas_t20 as *const (), &TRAMP_OVERSEAS_T20);
-    install_one(exe_base + (VA_PLAYER_MAX_WORTH - IMAGE_BASE), hk_player_worth as *const (), &TRAMP_PLAYER_WORTH);
-    install_one(exe_base + (VA_MATCH_DATA_SETUP - IMAGE_BASE), hk_match_setup as *const (), &TRAMP_MATCH_SETUP);
-    install_one(exe_base + (VA_COND_INIT - IMAGE_BASE), hk_cond_init as *const (), &TRAMP_COND_INIT);
-    install_one(exe_base + (VA_COND_COPY - IMAGE_BASE), hk_cond_copy as *const (), &TRAMP_COND_COPY);
-    install_one(exe_base + (VA_COND_DTOR - IMAGE_BASE), hk_cond_dtor as *const (), &TRAMP_COND_DTOR);
-    install_one(exe_base + (VA_SIM_BOWL_DELIVERY - IMAGE_BASE), hk_sim_bowl_delivery as *const (), &TRAMP_SIM_BOWL_DELIVERY);
-    install_one(exe_base + (VA_SIM_COMMIT_BALL - IMAGE_BASE), hk_sim_commit_ball as *const (), &TRAMP_SIM_COMMIT_BALL);
-    install_one(exe_base + (VA_SIM_CHECK_WICKET - IMAGE_BASE), hk_sim_check_wicket as *const (), &TRAMP_SIM_CHECK_WICKET);
-    install_one(exe_base + (VA_TOSS_SCREEN_FLIP - IMAGE_BASE), hk_toss_flip as *const (), &TRAMP_TOSS_FLIP);
-    install_one(exe_base + (VA_SET_INJURY_BAN - IMAGE_BASE), hk_set_injury as *const (), &TRAMP_SET_INJURY);
-    install_one(exe_base + (VA_PLIST_CTOR - IMAGE_BASE), hk_plist_ctor as *const (), &TRAMP_PLIST_CTOR);
-    install_one(exe_base + (VA_PLIST_DTOR - IMAGE_BASE), hk_plist_dtor as *const (), &TRAMP_PLIST_DTOR);
-    install_one(exe_base + (VA_PLIST_POPULATE - IMAGE_BASE), hk_plist_populate as *const (), &TRAMP_PLIST_POPULATE);
-    install_one(exe_base + (VA_PLIST_PLACEHOLDERS - IMAGE_BASE), hk_plist_placeholders as *const (), &TRAMP_PLIST_PLACEHOLDERS);
+    install_one(r.get_bat_form, hk_get_bat_form as *const (), &TRAMP_BAT_FORM);
+    install_one(r.get_bowl_form, hk_get_bowl_form as *const (), &TRAMP_BOWL_FORM);
+    install_one(r.player_fitness, hk_get_fitness as *const (), &TRAMP_FITNESS);
+    install_one(r.trophy_add, hk_trophy_add as *const (), &TRAMP_TROPHY_ADD);
+    install_one(r.player_dtor, hk_player_dtor as *const (), &TRAMP_PLAYER_DTOR);
+    install_one(r.profile_refresh, hk_profile_refresh as *const (), &TRAMP_PROFILE_REFRESH);
+    install_one(r.profile_stats, hk_profile_stats as *const (), &TRAMP_PROFILE_STATS);
+    install_one(r.profile_dtor, hk_profile_dtor as *const (), &TRAMP_PROFILE_DTOR);
+    install_one(r.player_editor_refresh, hk_player_editor_refresh as *const (), &TRAMP_PLAYER_EDITOR_REFRESH);
+    install_one(r.db_load_all, hk_db_load_all as *const (), &TRAMP_DB_LOAD_ALL);
+    install_one(r.team_get_budget_rem, hk_get_budget_rem as *const (), &TRAMP_GET_BUDGET_REM);
+    install_one(r.team_max_overseas_sq, hk_overseas_sq as *const (), &TRAMP_OVERSEAS_SQ);
+    install_one(r.team_max_overseas_xi, hk_overseas_xi as *const (), &TRAMP_OVERSEAS_XI);
+    install_one(r.team_max_overseas_t20, hk_overseas_t20 as *const (), &TRAMP_OVERSEAS_T20);
+    install_one(r.player_max_worth, hk_player_worth as *const (), &TRAMP_PLAYER_WORTH);
+    install_one(r.match_data_setup, hk_match_setup as *const (), &TRAMP_MATCH_SETUP);
+    install_one(r.cond_init, hk_cond_init as *const (), &TRAMP_COND_INIT);
+    install_one(r.cond_copy, hk_cond_copy as *const (), &TRAMP_COND_COPY);
+    install_one(r.cond_dtor, hk_cond_dtor as *const (), &TRAMP_COND_DTOR);
+    install_one(r.sim_bowl_delivery, hk_sim_bowl_delivery as *const (), &TRAMP_SIM_BOWL_DELIVERY);
+    install_one(r.sim_commit_ball, hk_sim_commit_ball as *const (), &TRAMP_SIM_COMMIT_BALL);
+    install_one(r.sim_check_wicket, hk_sim_check_wicket as *const (), &TRAMP_SIM_CHECK_WICKET);
+    install_one(r.toss_screen_flip, hk_toss_flip as *const (), &TRAMP_TOSS_FLIP);
+    install_one(r.set_injury_ban, hk_set_injury as *const (), &TRAMP_SET_INJURY);
+    install_one(r.plist_ctor, hk_plist_ctor as *const (), &TRAMP_PLIST_CTOR);
+    install_one(r.plist_dtor, hk_plist_dtor as *const (), &TRAMP_PLIST_DTOR);
+    install_one(r.plist_populate, hk_plist_populate as *const (), &TRAMP_PLIST_POPULATE);
+    install_one(r.plist_placeholders, hk_plist_placeholders as *const (), &TRAMP_PLIST_PLACEHOLDERS);
     sim::install_hooks(exe_base, install_one, install_one, install_one, install_one, install_one, install_one, install_one);
-    install_one(exe_base + (VA_PLIST_ADD_ROW - IMAGE_BASE), hk_plist_add_row as *const (), &TRAMP_PLIST_ADD_ROW);
-    install_one(exe_base + (VA_COACH_ASSIGN_SESSION - IMAGE_BASE), hk_coach_assign as *const (), &TRAMP_COACH_ASSIGN);
+    install_one(r.plist_add_row, hk_plist_add_row as *const (), &TRAMP_PLIST_ADD_ROW);
+    install_one(r.coach_assign_session, hk_coach_assign as *const (), &TRAMP_COACH_ASSIGN);
     let retire_hooks: [*const (); 6] = [
         hk_retire_0 as *const (),
         hk_retire_1 as *const (),
@@ -1183,8 +1115,16 @@ unsafe fn install_game_hooks() {
         hk_retire_4 as *const (),
         hk_retire_5 as *const (),
     ];
+    let retire_addrs = [
+        r.player_retire_0,
+        r.player_retire_1,
+        r.player_retire_2,
+        r.player_retire_3,
+        r.player_retire_4,
+        r.player_retire_5,
+    ];
     for i in 0..6 {
-        install_one(exe_base + (VA_PLAYER_RETIRE_BASE[i] - IMAGE_BASE), retire_hooks[i], &TRAMP_RETIRE[i]);
+        install_one(retire_addrs[i], retire_hooks[i], &TRAMP_RETIRE[i]);
     }
 
     // Load persistent Never Out / Every Ball Wicket player flags at startup
@@ -1214,15 +1154,15 @@ unsafe fn replace_loaded_players(entries: Vec<(usize, Option<String>)>) -> usize
 }
 
 pub(crate) unsafe fn load_team_squad_players(team_ptr: usize) -> usize {
-    let Some(&base) = EXE_BASE.get() else {
+    let addr = resolver::addrs().team_get_squad_player;
+    if addr <= 0x10000 {
         return 0;
-    };
+    }
     let sq_count = player::get_i32(team_ptr, player::TEAM_OFF_SQUAD_COUNT);
     if sq_count <= 0 || sq_count > 120 {
         return 0;
     }
-    let get_player: TeamGetSquadPlayerFn =
-        std::mem::transmute(base + (VA_TEAM_GET_SQUAD_PLAYER - IMAGE_BASE));
+    let get_player: TeamGetSquadPlayerFn = std::mem::transmute(addr);
 
     let mut entries = Vec::with_capacity(sq_count as usize);
     for i in 0..sq_count {
@@ -1266,9 +1206,10 @@ unsafe fn get_active_db() -> usize {
 }
 
 pub(crate) unsafe fn search_all_db_players(query: &str, limit: usize) -> usize {
-    let Some(&base) = EXE_BASE.get() else {
+    let lookup_addr = resolver::addrs().db_lookup_player;
+    if lookup_addr <= 0x10000 {
         return 0;
-    };
+    }
     let db = get_active_db();
     if db <= 0x10000 {
         return 0;
@@ -1280,8 +1221,7 @@ pub(crate) unsafe fn search_all_db_players(query: &str, limit: usize) -> usize {
         return 0;
     }
 
-    let lookup: DbLookupPlayerFn =
-        std::mem::transmute(base + (VA_DB_LOOKUP_PLAYER - IMAGE_BASE));
+    let lookup: DbLookupPlayerFn = std::mem::transmute(lookup_addr);
     let q_low = query.trim().to_lowercase();
     let cap = (total as usize).min(20000);
     let mut matched = Vec::with_capacity(limit);
@@ -1305,16 +1245,17 @@ pub(crate) unsafe fn search_all_db_players(query: &str, limit: usize) -> usize {
 }
 
 pub(crate) unsafe fn get_all_db_teams(ipl_mode: bool) -> Vec<player::TeamInfo> {
-    let Some(&base) = EXE_BASE.get() else {
+    let lookup_addr = resolver::addrs().db_team_lookup;
+    if lookup_addr <= 0x10000 {
         return Vec::new();
-    };
+    }
     let db = get_active_db();
     if db <= 0x10000 {
         return Vec::new();
     }
     let teams_db = db + 0x228;
     let lookup: unsafe extern "C" fn(usize, u16, *mut usize) -> i32 =
-        std::mem::transmute(base + (0x1402E_1A40usize - IMAGE_BASE));
+        std::mem::transmute(lookup_addr);
     let mut out = Vec::new();
     let mut seen = Vec::new();
     for tid in 1u16..=512u16 {
@@ -1395,9 +1336,10 @@ unsafe fn read_live_table_players(tbl_ptr: usize) -> Option<Vec<usize>> {
     if tbl_ptr <= 0x10000 {
         return None;
     }
-    let Some(&base) = EXE_BASE.get() else {
+    let hash_addr = resolver::addrs().str_hash;
+    if hash_addr <= 0x10000 {
         return None;
-    };
+    }
     let vt = *(tbl_ptr as *const usize);
     if vt <= 0x10000 {
         return None;
@@ -1408,7 +1350,7 @@ unsafe fn read_live_table_players(tbl_ptr: usize) -> Option<Vec<usize>> {
 
     let get_count: GetCountFn = std::mem::transmute(*((vt + 0x08) as *const usize));
     let get_row: GetRowFn = std::mem::transmute(*((vt + 0x20) as *const usize));
-    let str_hash: StrHashFn = std::mem::transmute(base + (VA_STR_HASH - IMAGE_BASE));
+    let str_hash: StrHashFn = std::mem::transmute(hash_addr);
     let data_key = str_hash(b"data\0".as_ptr() as *const c_char);
 
     let count = get_count(tbl_ptr);
@@ -1503,9 +1445,10 @@ pub(crate) unsafe fn get_screen_scout_lists() -> (u64, Vec<ScreenListInfo>) {
 
 pub(crate) unsafe fn get_team_players_raw(team_ptr: usize) -> Vec<usize> {
     let mut out = Vec::new();
-    let Some(&base) = EXE_BASE.get() else {
+    let addr = resolver::addrs().team_get_squad_player;
+    if addr <= 0x10000 {
         return out;
-    };
+    }
     if team_ptr <= 0x10000 {
         return out;
     }
@@ -1513,8 +1456,7 @@ pub(crate) unsafe fn get_team_players_raw(team_ptr: usize) -> Vec<usize> {
     if sq_count <= 0 || sq_count > 120 {
         return out;
     }
-    let get_player: TeamGetSquadPlayerFn =
-        std::mem::transmute(base + (VA_TEAM_GET_SQUAD_PLAYER - IMAGE_BASE));
+    let get_player: TeamGetSquadPlayerFn = std::mem::transmute(addr);
     for i in 0..sq_count {
         let mut p_ptr: usize = 0;
         get_player(team_ptr, i, &mut p_ptr);
@@ -1583,7 +1525,8 @@ pub(crate) unsafe fn classify_team(team_ptr: usize) -> player::TeamInfo {
     let id_a = *((team_ptr + player::TEAM_OFF_ID) as *const i16);
     let id_b = *((team_ptr + player::TEAM_OFF_ALT_ID) as *const i16);
     let team_id = if id_a != id_b && id_b > 0 { id_b } else { id_a };
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.exe_base == 0 {
         return player::TeamInfo {
             ptr: team_ptr,
             name: raw_name,
@@ -1595,13 +1538,24 @@ pub(crate) unsafe fn classify_team(team_ptr: usize) -> player::TeamInfo {
             max_ov_sq: 0,
         };
     };
-    let is_club_fn: TeamGetI32Fn = std::mem::transmute(base + (VA_TEAM_IS_CLUB - IMAGE_BASE));
-    let is_fran_fn: TeamGetI32Fn = std::mem::transmute(base + (VA_TEAM_IS_FRANCHISE - IMAGE_BASE));
-    let comp_fn: TeamCompIdFn = std::mem::transmute(base + (VA_TEAM_COMP_ID - IMAGE_BASE));
-
-    let is_club = is_club_fn(team_ptr) != 0;
-    let is_fran = is_fran_fn(team_ptr) != 0;
-    let comp_id = comp_fn(team_ptr);
+    let is_club = if r.team_is_club > 0x10000 {
+        let is_club_fn: TeamGetI32Fn = std::mem::transmute(r.team_is_club);
+        is_club_fn(team_ptr) != 0
+    } else {
+        false
+    };
+    let is_fran = if r.team_is_franchise > 0x10000 {
+        let is_fran_fn: TeamGetI32Fn = std::mem::transmute(r.team_is_franchise);
+        is_fran_fn(team_ptr) != 0
+    } else {
+        false
+    };
+    let comp_id = if r.team_comp_id > 0x10000 {
+        let comp_fn: TeamCompIdFn = std::mem::transmute(r.team_comp_id);
+        comp_fn(team_ptr)
+    } else {
+        0
+    };
 
     let kind = if is_ipl_team_name(&raw_name)
         || (is_fran && comp_id == 2 && !is_hundred_team_name(&raw_name))
@@ -1647,9 +1601,14 @@ pub(crate) unsafe fn get_domestic_db_prospects(
     max_results: usize,
 ) -> Vec<usize> {
     let mut out = Vec::new();
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.db_lookup_player <= 0x10000
+        || r.player_elig_id <= 0x10000
+        || r.player_is_ovs_comp <= 0x10000
+        || r.player_age <= 0x10000
+    {
         return out;
-    };
+    }
     let db = get_active_db();
     if db <= 0x10000 {
         return out;
@@ -1660,13 +1619,10 @@ pub(crate) unsafe fn get_domestic_db_prospects(
     if total <= 0 || id_arr.is_null() || (id_arr as usize) <= 0x10000 {
         return out;
     }
-    let lookup: DbLookupPlayerFn =
-        std::mem::transmute(base + (VA_DB_LOOKUP_PLAYER - IMAGE_BASE));
-    let get_elig: PlayerEligIdFn =
-        std::mem::transmute(base + (VA_PLAYER_ELIG_ID - IMAGE_BASE));
-    let get_ovs: PlayerOvsCompFn =
-        std::mem::transmute(base + (VA_PLAYER_IS_OVS_COMP - IMAGE_BASE));
-    let get_age: PlayerAgeFn = std::mem::transmute(base + (VA_PLAYER_AGE - IMAGE_BASE));
+    let lookup: DbLookupPlayerFn = std::mem::transmute(r.db_lookup_player);
+    let get_elig: PlayerEligIdFn = std::mem::transmute(r.player_elig_id);
+    let get_ovs: PlayerOvsCompFn = std::mem::transmute(r.player_is_ovs_comp);
+    let get_age: PlayerAgeFn = std::mem::transmute(r.player_age);
 
     let target_nat: u16 = if !ipl_mode && intl_team_ptr > 0x10000 {
         let info = classify_team(intl_team_ptr);
@@ -1755,12 +1711,20 @@ pub(crate) unsafe fn read_player_snapshot_attrs(p_ptr: usize) -> Option<PlayerSn
     if p_ptr <= 0x10000 {
         return None;
     }
-    let &base = EXE_BASE.get()?;
-    let get_age: PlayerAgeFn = std::mem::transmute(base + (VA_PLAYER_AGE - IMAGE_BASE));
-    let get_cur_bat: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BAT - IMAGE_BASE));
-    let get_peak_bat: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BAT - IMAGE_BASE));
-    let get_cur_bowl: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BOWL - IMAGE_BASE));
-    let get_peak_bowl: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BOWL - IMAGE_BASE));
+    let r = resolver::addrs();
+    if r.player_age <= 0x10000
+        || r.player_cur_bat <= 0x10000
+        || r.player_peak_bat <= 0x10000
+        || r.player_cur_bowl <= 0x10000
+        || r.player_peak_bowl <= 0x10000
+    {
+        return None;
+    }
+    let get_age: PlayerAgeFn = std::mem::transmute(r.player_age);
+    let get_cur_bat: PlayerCurSkillFn = std::mem::transmute(r.player_cur_bat);
+    let get_peak_bat: PlayerProjSkillFn = std::mem::transmute(r.player_peak_bat);
+    let get_cur_bowl: PlayerCurSkillFn = std::mem::transmute(r.player_cur_bowl);
+    let get_peak_bowl: PlayerProjSkillFn = std::mem::transmute(r.player_peak_bowl);
 
     let age = get_age(p_ptr).clamp(15, 60);
     let flags = *((p_ptr + player::OFF_FLAGS) as *const u32);
@@ -2036,16 +2000,24 @@ pub(crate) unsafe fn evaluate_scout_list(
     intl_format: u8,
     active_team_ptr: usize,
 ) -> Vec<player::ScoutReport> {
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.player_age <= 0x10000
+        || r.player_cur_bat <= 0x10000
+        || r.player_peak_bat <= 0x10000
+        || r.player_cur_bowl <= 0x10000
+        || r.player_peak_bowl <= 0x10000
+        || r.player_is_ovs_comp <= 0x10000
+        || r.player_elig_id <= 0x10000
+    {
         return Vec::new();
-    };
-    let get_age: PlayerAgeFn = std::mem::transmute(base + (VA_PLAYER_AGE - IMAGE_BASE));
-    let get_cur_bat: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BAT - IMAGE_BASE));
-    let get_peak_bat: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BAT - IMAGE_BASE));
-    let get_cur_bowl: PlayerCurSkillFn = std::mem::transmute(base + (VA_PLAYER_CUR_BOWL - IMAGE_BASE));
-    let get_peak_bowl: PlayerProjSkillFn = std::mem::transmute(base + (VA_PLAYER_PEAK_BOWL - IMAGE_BASE));
-    let get_ovs: PlayerOvsCompFn = std::mem::transmute(base + (VA_PLAYER_IS_OVS_COMP - IMAGE_BASE));
-    let get_elig: PlayerEligIdFn = std::mem::transmute(base + (VA_PLAYER_ELIG_ID - IMAGE_BASE));
+    }
+    let get_age: PlayerAgeFn = std::mem::transmute(r.player_age);
+    let get_cur_bat: PlayerCurSkillFn = std::mem::transmute(r.player_cur_bat);
+    let get_peak_bat: PlayerProjSkillFn = std::mem::transmute(r.player_peak_bat);
+    let get_cur_bowl: PlayerCurSkillFn = std::mem::transmute(r.player_cur_bowl);
+    let get_peak_bowl: PlayerProjSkillFn = std::mem::transmute(r.player_peak_bowl);
+    let get_ovs: PlayerOvsCompFn = std::mem::transmute(r.player_is_ovs_comp);
+    let get_elig: PlayerEligIdFn = std::mem::transmute(r.player_elig_id);
 
     let intl_nat: u16 = if !ipl_mode && active_team_ptr > 0x10000 {
         let info = classify_team(active_team_ptr);
@@ -2299,13 +2271,16 @@ pub(crate) unsafe fn ensure_unlimited_training_sessions(team_ptr: usize) {
     if team_ptr <= 0x10000 {
         return;
     }
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.coach_set_sessions <= 0x10000 {
         return;
-    };
-    let set_sessions: StaffSetSessionsFn =
-        std::mem::transmute(base + (VA_COACH_SET_SESSIONS - IMAGE_BASE));
-    for va in [VA_TEAM_GET_COACH_OBJ, VA_TEAM_GET_FIELD_OBJ, VA_TEAM_GET_PHYSIO_OBJ] {
-        let get_obj: TeamGetStaffObjFn = std::mem::transmute(base + (va - IMAGE_BASE));
+    }
+    let set_sessions: StaffSetSessionsFn = std::mem::transmute(r.coach_set_sessions);
+    for va in [r.team_get_coach_obj, r.team_get_field_obj, r.team_get_physio_obj] {
+        if va <= 0x10000 {
+            continue;
+        }
+        let get_obj: TeamGetStaffObjFn = std::mem::transmute(va);
         let mut obj_ptr: usize = 0;
         get_obj(team_ptr, &mut obj_ptr);
         if obj_ptr > 0x10000 {
@@ -2417,12 +2392,16 @@ pub(crate) unsafe fn assign_player_training(
     if team_ptr <= 0x10000 || player_ptr <= 0x10000 {
         return;
     }
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.team_get_coach_obj <= 0x10000
+        || r.team_get_field_obj <= 0x10000
+        || r.team_get_physio_obj <= 0x10000
+    {
         return;
-    };
-    let get_coach: TeamGetStaffObjFn = std::mem::transmute(base + (VA_TEAM_GET_COACH_OBJ - IMAGE_BASE));
-    let get_field: TeamGetStaffObjFn = std::mem::transmute(base + (VA_TEAM_GET_FIELD_OBJ - IMAGE_BASE));
-    let get_phys: TeamGetStaffObjFn = std::mem::transmute(base + (VA_TEAM_GET_PHYSIO_OBJ - IMAGE_BASE));
+    }
+    let get_coach: TeamGetStaffObjFn = std::mem::transmute(r.team_get_coach_obj);
+    let get_field: TeamGetStaffObjFn = std::mem::transmute(r.team_get_field_obj);
+    let get_phys: TeamGetStaffObjFn = std::mem::transmute(r.team_get_physio_obj);
 
     let mut coach_obj = 0usize;
     let mut field_obj = 0usize;
@@ -2438,8 +2417,8 @@ pub(crate) unsafe fn assign_player_training(
         if let Some(orig) = TRAMP_COACH_ASSIGN.get() {
             hk_coach_assign(obj, player_ptr, mode, k, 0, ft);
             let _ = orig;
-        } else {
-            let f: CoachAssignFn = std::mem::transmute(base + (VA_COACH_ASSIGN_SESSION - IMAGE_BASE));
+        } else if r.coach_assign_session > 0x10000 {
+            let f: CoachAssignFn = std::mem::transmute(r.coach_assign_session);
             f(obj, player_ptr, mode, k, 0, ft);
         }
     };
@@ -2485,11 +2464,12 @@ pub(crate) unsafe fn pickup_players_to_team(team_ptr: usize, ptrs: &[usize]) -> 
     if team_ptr <= 0x10000 {
         return 0;
     }
-    let Some(&base) = EXE_BASE.get() else {
+    let addr = resolver::addrs().team_add_player;
+    if addr <= 0x10000 {
         return 0;
-    };
+    }
     type TeamAddPlayerFn = unsafe extern "C" fn(usize, u16);
-    let add_fn: TeamAddPlayerFn = std::mem::transmute(base + (VA_TEAM_ADD_PLAYER - IMAGE_BASE));
+    let add_fn: TeamAddPlayerFn = std::mem::transmute(addr);
     let mut existing: std::collections::HashSet<u16> = get_team_players_raw(team_ptr)
         .into_iter()
         .filter(|&p| p > 0x10000)
@@ -2642,11 +2622,12 @@ pub(crate) unsafe fn get_staff_session_limits(team_ptr: usize) -> (usize, usize,
     if team_ptr <= 0x10000 {
         return (0, 0, 0);
     }
-    let Some(&base) = EXE_BASE.get() else {
-        return (0, 0, 0);
-    };
+    let r = resolver::addrs();
     let get_obj_raw = |va: usize| -> usize {
-        let f: TeamGetStaffObjFn = std::mem::transmute(base + (va - IMAGE_BASE));
+        if va <= 0x10000 {
+            return 0;
+        }
+        let f: TeamGetStaffObjFn = std::mem::transmute(va);
         let mut obj: usize = 0;
         f(team_ptr, &mut obj);
         if obj > 0x10000 {
@@ -2656,9 +2637,9 @@ pub(crate) unsafe fn get_staff_session_limits(team_ptr: usize) -> (usize, usize,
         }
     };
     (
-        get_obj_raw(VA_TEAM_GET_COACH_OBJ),
-        get_obj_raw(VA_TEAM_GET_FIELD_OBJ),
-        get_obj_raw(VA_TEAM_GET_PHYSIO_OBJ),
+        get_obj_raw(r.team_get_coach_obj),
+        get_obj_raw(r.team_get_field_obj),
+        get_obj_raw(r.team_get_physio_obj),
     )
 }
 
@@ -2839,15 +2820,18 @@ pub(crate) unsafe fn run_nuanced_training_session(team_ptr: usize, style: u8) ->
 }
 
 pub(crate) unsafe fn max_team_staff_sessions(team_ptr: usize, sessions: u32) -> usize {
-    let Some(&base) = EXE_BASE.get() else {
+    let r = resolver::addrs();
+    if r.coach_set_sessions <= 0x10000 {
         return 0;
-    };
-    let set_sessions: StaffSetSessionsFn =
-        std::mem::transmute(base + (VA_COACH_SET_SESSIONS - IMAGE_BASE));
-    let fns = [VA_TEAM_GET_COACH_OBJ, VA_TEAM_GET_FIELD_OBJ, VA_TEAM_GET_PHYSIO_OBJ];
+    }
+    let set_sessions: StaffSetSessionsFn = std::mem::transmute(r.coach_set_sessions);
+    let fns = [r.team_get_coach_obj, r.team_get_field_obj, r.team_get_physio_obj];
     let mut count = 0usize;
     for va in fns {
-        let get_obj: TeamGetStaffObjFn = std::mem::transmute(base + (va - IMAGE_BASE));
+        if va <= 0x10000 {
+            continue;
+        }
+        let get_obj: TeamGetStaffObjFn = std::mem::transmute(va);
         let mut obj_ptr: usize = 0;
         get_obj(team_ptr, &mut obj_ptr);
         if obj_ptr > 0x10000 {
@@ -2859,16 +2843,25 @@ pub(crate) unsafe fn max_team_staff_sessions(team_ptr: usize, sessions: u32) -> 
 }
 
 pub(crate) unsafe fn set_player_keeper(player_ptr: usize, enable: bool) {
-    if let Some(&base) = EXE_BASE.get() {
-        let f: PlayerFlagSetFn = std::mem::transmute(base + (VA_PLAYER_SET_KEEPER - IMAGE_BASE));
+    let addr = resolver::addrs().player_set_keeper;
+    if addr > 0x10000 {
+        let f: PlayerFlagSetFn = std::mem::transmute(addr);
         f(player_ptr, if enable { 1 } else { 0 });
     }
 }
 
 pub(crate) unsafe fn unretire_all_formats(player_ptr: usize) {
-    if let Some(&base) = EXE_BASE.get() {
-        for va in VA_PLAYER_RETIRE_BASE {
-            let f: PlayerFlagSetFn = std::mem::transmute(base + (va - IMAGE_BASE));
+    let r = resolver::addrs();
+    for va in [
+        r.player_retire_0,
+        r.player_retire_1,
+        r.player_retire_2,
+        r.player_retire_3,
+        r.player_retire_4,
+        r.player_retire_5,
+    ] {
+        if va > 0x10000 {
+            let f: PlayerFlagSetFn = std::mem::transmute(va);
             f(player_ptr, 0);
         }
     }

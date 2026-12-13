@@ -17,21 +17,13 @@
 //!       story.md
 //!       match_log.csv
 
-use crate::{player, read_player_snapshot_attrs, IMAGE_BASE, VA_APP_STATE};
+use crate::{player, read_player_snapshot_attrs, resolver};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
-
-const VA_TROPHY_MGR: usize = 0x1408B_0350;      // DAT_1408b0350 (GETrophyManager*)
-const VA_COMP_NAME_TABLE: usize = 0x14072_3C20; // DAT_140723c20 (stride 0x10)
-const VA_COMP_NAME_OVR: usize = 0x14072_3F20;   // DAT_140723f20 (stride 0x10)
-const VA_DAY_BUCKETS_LEN: usize = 0x14022_4BC0; // FUN_140224bc0(bucket) -> i32
-const VA_DAY_BUCKET_GET: usize = 0x14022_4A40;  // FUN_140224a40(bucket, idx) -> fix_ptr
-const VA_DB_TEAM_LOOKUP: usize = 0x1402E_1A40;  // FUN_1402e1a40(teams_db, id, &out) -> i32
-const VA_DB_PLAYER_LOOKUP: usize = 0x14028_8F40;// FUN_140288f40(players_db, id, &out)
 
 type DayLenFn = unsafe extern "C" fn(usize) -> i32;
 type DayGetFn = unsafe extern "C" fn(usize, i32) -> usize;
@@ -666,15 +658,24 @@ unsafe fn read_game_cstr_slot(addr: usize) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-unsafe fn competition_name_format_tier(base: usize, comp_id: u32) -> (String, String, String, bool) {
+unsafe fn competition_name_format_tier(_base: usize, comp_id: u32) -> (String, String, String, bool) {
     let cid = comp_id & 0x7F;
     let is_100 = matches!(cid, 4 | 5 | 6);
     if cid < 0x30 {
-        let ovr_entry = base + (VA_COMP_NAME_OVR - IMAGE_BASE) + (cid as usize) * 16;
-        let def_entry = base + (VA_COMP_NAME_TABLE - IMAGE_BASE) + (cid as usize) * 16;
-        let name = read_game_cstr_slot(ovr_entry)
-            .or_else(|| read_game_cstr_slot(def_entry))
-            .unwrap_or_else(|| format!("Competition #{}", cid));
+        let r = resolver::addrs();
+        let name = (if r.comp_name_ovr > 0x10000 {
+            read_game_cstr_slot(r.comp_name_ovr + (cid as usize) * 16)
+        } else {
+            None
+        })
+        .or_else(|| {
+            if r.comp_name_table > 0x10000 {
+                read_game_cstr_slot(r.comp_name_table + (cid as usize) * 16)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| format!("Competition #{}", cid));
         let low = name.to_ascii_lowercase();
         let is_franchise = low.contains("indian 20")
             || low.contains("ipl")
@@ -734,11 +735,12 @@ unsafe fn competition_name_format_tier(base: usize, comp_id: u32) -> (String, St
     (name.to_string(), fmt.to_string(), tier.to_string(), false)
 }
 
-unsafe fn lookup_team_name(base: usize, teams_db: usize, tid: u16) -> String {
-    if tid == 0 || teams_db < 0x10000 {
+unsafe fn lookup_team_name(_base: usize, teams_db: usize, tid: u16) -> String {
+    let addr = resolver::addrs().db_team_lookup;
+    if tid == 0 || teams_db < 0x10000 || addr <= 0x10000 {
         return format!("Team_{}", tid);
     }
-    let f: TeamLookupFn = std::mem::transmute(base + (VA_DB_TEAM_LOOKUP - IMAGE_BASE));
+    let f: TeamLookupFn = std::mem::transmute(addr);
     let mut tptr: usize = 0;
     if f(teams_db, tid, &mut tptr) != 0 && tptr > 0x10000 {
         let nm = player::read_cstring_a(tptr + player::TEAM_OFF_NAME_CSTR);
@@ -749,11 +751,12 @@ unsafe fn lookup_team_name(base: usize, teams_db: usize, tid: u16) -> String {
     format!("Team_{}", tid)
 }
 
-unsafe fn lookup_player_ptr(base: usize, players_db: usize, pid: u16) -> usize {
-    if pid == 0 || players_db < 0x10000 {
+unsafe fn lookup_player_ptr(_base: usize, players_db: usize, pid: u16) -> usize {
+    let addr = resolver::addrs().db_lookup_player;
+    if pid == 0 || players_db < 0x10000 || addr <= 0x10000 {
         return 0;
     }
-    let f: PlayerLookupFn = std::mem::transmute(base + (VA_DB_PLAYER_LOOKUP - IMAGE_BASE));
+    let f: PlayerLookupFn = std::mem::transmute(addr);
     let mut pptr: usize = 0;
     f(players_db, pid, &mut pptr);
     if pptr > 0x10000 { pptr } else { 0 }
@@ -1848,8 +1851,10 @@ fn trophy_label(tid: u32) -> String {
     }
 }
 
-pub unsafe fn current_season_year(base: usize) -> i32 {
-    let app = *((base + (VA_APP_STATE - IMAGE_BASE)) as *const usize);
+pub unsafe fn current_season_year(_base: usize) -> i32 {
+    let slot = resolver::addrs().app_state;
+    if slot < 0x10000 { return 2026; }
+    let app = *(slot as *const usize);
     if app < 0x10000 { return 2026; }
     let engine = *((app + 0x688) as *const usize);
     if engine < 0x10000 { return 2026; }
@@ -1891,7 +1896,11 @@ pub unsafe fn scan_and_log_all(my_team_only: bool) -> (usize, usize) {
     let Some(&base) = crate::EXE_BASE.get() else {
         return (0, 0);
     };
-    let app = *((base + (VA_APP_STATE - IMAGE_BASE)) as *const usize);
+    let r = resolver::addrs();
+    if r.app_state < 0x10000 || r.day_buckets_len < 0x10000 || r.day_bucket_get < 0x10000 {
+        return (0, 0);
+    }
+    let app = *(r.app_state as *const usize);
     if app < 0x10000 { return (0, 0); }
     let engine = *((app + 0x688) as *const usize);
     if engine < 0x10000 { return (0, 0); }
@@ -1915,8 +1924,8 @@ pub unsafe fn scan_and_log_all(my_team_only: bool) -> (usize, usize) {
     let my_set: HashSet<String> = my_teams.iter().cloned().collect();
     let managed_str = my_teams.join(" / ");
 
-    let day_len: DayLenFn = std::mem::transmute(base + (VA_DAY_BUCKETS_LEN - IMAGE_BASE));
-    let day_get: DayGetFn = std::mem::transmute(base + (VA_DAY_BUCKET_GET - IMAGE_BASE));
+    let day_len: DayLenFn = std::mem::transmute(r.day_buckets_len);
+    let day_get: DayGetFn = std::mem::transmute(r.day_bucket_get);
 
     let mut new_matches = 0usize;
     let mut new_trophies = 0usize;
@@ -1959,7 +1968,11 @@ pub unsafe fn scan_and_log_all(my_team_only: bool) -> (usize, usize) {
             }
         }
 
-        let trophy_mgr = *((base + (VA_TROPHY_MGR - IMAGE_BASE)) as *const usize);
+        let trophy_mgr = if r.trophy_mgr > 0x10000 {
+            *(r.trophy_mgr as *const usize)
+        } else {
+            0
+        };
         if trophy_mgr > 0x10000 {
             let cnt = *((trophy_mgr + 0x14) as *const i32);
             let ptr = *((trophy_mgr + 0x28) as *const *const u32);
