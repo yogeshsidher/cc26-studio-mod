@@ -9,11 +9,12 @@ echo.
 
 set "SRC_DIR=%~dp0"
 set "MOD_DLL="
-if exist "%SRC_DIR%SDL2.dll" set "MOD_DLL=%SRC_DIR%SDL2.dll"
+if exist "%SRC_DIR%mod menu.dll" set "MOD_DLL=%SRC_DIR%mod menu.dll"
+if not defined MOD_DLL if exist "%SRC_DIR%SDL2.dll" set "MOD_DLL=%SRC_DIR%SDL2.dll"
 if not defined MOD_DLL if exist "%SRC_DIR%dist\SDL2.dll" set "MOD_DLL=%SRC_DIR%dist\SDL2.dll"
 
 if not defined MOD_DLL (
-    echo [ERROR] Could not find modded SDL2.dll next to this script or in dist\.
+    echo [ERROR] Could not find "mod menu.dll" next to this script.
     pause
     exit /b 1
 )
